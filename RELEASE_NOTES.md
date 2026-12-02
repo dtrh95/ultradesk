@@ -1,6 +1,6 @@
-## UltraDesk (Rust Edition) v1.2.0
+## UltraDesk (Rust Edition) v1.2.1
 
-Release **v1.2.0** of **UltraDesk (Rust Edition)** (`ultradesk-rust`) — Add Windows MSI installer, auto-reconnect on drop, background system tray mode, and focused Windows key capture.
+Release **v1.2.1** of **UltraDesk (Rust Edition)** (`ultradesk-rust`) — Prioritize all keyboard shortcuts on Windows and Linux while UltraDesk is focused.
 
 ---
 

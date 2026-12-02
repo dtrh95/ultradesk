@@ -1,5 +1,5 @@
 Name:           ultradesk-rust
-Version:        1.2.0
+Version:        1.2.1
 Release:        1
 Summary:        Remote desktop controller and host for Linux (Rust Edition)
 License:        MIT
@@ -65,7 +65,8 @@ elif [ $1 -eq 2 ]; then
 fi
 
 %changelog
-* Tue Dec 01 2026 Hieu Doan <dtrunghieu96@gmail.com> - 1.2.0-1
+* Wed Dec 02 2026 Hieu Doan <dtrunghieu96@gmail.com> - 1.2.1-1
+- Prioritize all keyboard shortcuts on Windows and Linux while UltraDesk is focused
 - Add Windows MSI installer, auto-reconnect on drop, background system tray mode, and focused Windows key capture
 - Hide popup console window on Windows GUI launch while preserving CLI and MCP stdio
 - Add native Windows support, adaptive tile encoding, frame pipelining, and hybrid H.264/WebCodecs streaming
