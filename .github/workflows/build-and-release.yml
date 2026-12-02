@@ -375,7 +375,7 @@ jobs:
           retention-days: 1
 
   build-arch:
-    name: Arch Linux (zstd)
+    name: Arch Linux (pkg.tar.zst)
     needs: [verify-tag-pusher]
     if: github.actor == 'dtrh95' && (github.triggering_actor == 'dtrh95' || github.triggering_actor == 'github-actions[bot]') && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -383,11 +383,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
-      - name: Build on Arch Linux
+      - name: Build on Arch Linux and package .pkg.tar.zst
         uses: addnab/docker-run-action@4f65fabd2431ebc8d299f8e5a018d79a769ae185
         with:
           image: archlinux:latest
-          options: -v ${{ github.workspace }}:/work
+          options: -v ${{ github.workspace }}:/work -e REF_NAME=${{ github.ref_name }}
           run: |
             set -euo pipefail
             pacman -Syu --noconfirm \
@@ -400,14 +400,37 @@ jobs:
             make install PREFIX=/usr DESTDIR=/work/arch-dist
             find /work/arch-dist/usr/bin -type f \
               -exec strip --strip-all {} + 2>/dev/null || true
+            chmod -R a+rX /work/arch-dist
 
-      - name: Package as tar.zst and portable linux tar.gz
+            CLEAN_VER="${REF_NAME#v}"
+            CLEAN_VER="${CLEAN_VER//\//-}"
+            useradd -m builder
+            mkdir -p /tmp/archpkg
+            cat > /tmp/archpkg/PKGBUILD <<EOF
+            pkgname=ultradesk-rust
+            pkgver=${CLEAN_VER}
+            pkgrel=1
+            pkgdesc="Remote desktop controller and host for Linux (Rust Edition)"
+            arch=('x86_64')
+            url="https://github.com/dtrh95/ultradesk"
+            license=('MIT')
+            depends=('gcc-libs' 'openssl' 'libxcb' 'zstd' 'gtk3' 'webkit2gtk-4.1' 'libsoup3')
+            options=('!strip' '!debug' '!lto')
+
+            package() {
+              cp -a /work/arch-dist/. "\${pkgdir}/"
+            }
+            EOF
+            chown -R builder:builder /tmp/archpkg
+            su - builder -c "cd /tmp/archpkg && PKGEXT='.pkg.tar.zst' makepkg --noconfirm --nodeps"
+            cp "/tmp/archpkg/ultradesk-rust-${CLEAN_VER}-1-x86_64.pkg.tar.zst" /work/
+
+      - name: Package portable linux tar.gz
         env:
           REF_NAME: ${{ github.ref_name }}
         run: |
           VERSION="${REF_NAME}"
           VERSION="${VERSION//\//-}"
-          tar -c -I 'zstd -19 -T0' -f "ultradesk-rust-${VERSION}-x86_64-archlinux.tar.zst" -C arch-dist .
           mkdir -p portable-dist
           cp arch-dist/usr/bin/ultradesk-rust portable-dist/
           cp viewer.html 8bit.dat portable-dist/
@@ -416,9 +439,9 @@ jobs:
       - name: Upload Arch and Portable Linux artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: arch-tar-zst
+          name: arch-pkg-tar-zst
           path: |
-            ultradesk-rust-*-x86_64-archlinux.tar.zst
+            ultradesk-rust-*-x86_64.pkg.tar.zst
             ultradesk-rust-*-x86_64-linux.tar.gz
           retention-days: 1
 

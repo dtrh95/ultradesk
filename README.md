@@ -154,9 +154,8 @@ sudo zypper install -y "https://github.com/dtrh95/ultradesk/releases/latest/down
 ### 6. Arch Linux, Manjaro, and EndeavourOS
 
 ```bash
-curl -fLO "https://github.com/dtrh95/ultradesk/releases/latest/download/ultradesk-rust-v1.2.1-x86_64-archlinux.tar.zst"
-sudo pacman -S --needed --noconfirm openssl libxcb zstd gtk3 webkit2gtk-4.1 libsoup3
-sudo tar --zstd -xvf ultradesk-rust-v1.2.1-x86_64-archlinux.tar.zst -C /
+curl -fLO "https://github.com/dtrh95/ultradesk/releases/latest/download/ultradesk-rust-1.2.1-1-x86_64.pkg.tar.zst"
+sudo pacman -U --noconfirm ultradesk-rust-1.2.1-1-x86_64.pkg.tar.zst
 ```
 
 ---

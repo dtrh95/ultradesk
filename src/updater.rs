@@ -15,6 +15,11 @@ use sha2::{Digest, Sha256};
 pub const DEFAULT_GITHUB_API_URL: &str =
     "https://api.github.com/repos/dtrh95/ultradesk/releases/latest";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const ARCH_OVERWRITE_GLOBS: &str = "usr/bin/ultradesk-rust,usr/share/ultradesk-rust/*,usr/share/applications/ultradesk-rust.desktop,usr/share/metainfo/io.github.ultradesk.UltraDesk.metainfo.xml,usr/share/icons/hicolor/*/apps/ultradesk-rust.*,usr/share/licenses/ultradesk-rust/*";
+
+fn is_arch_pacman_package_name(name: &str) -> bool {
+    name.ends_with(".pkg.tar.zst") || name.ends_with(".pkg.tar.xz")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -228,7 +233,7 @@ impl InstallTarget {
                 format!("ultradesk-rust-{v}-1.{arch}.{distro}.rpm")
             }
             Self::ArchPkg { arch } => {
-                format!("ultradesk-rust-v{v}-{arch}-archlinux.tar.zst")
+                format!("ultradesk-rust-{v}-1-{arch}.pkg.tar.zst")
             }
             Self::NixOs => {
                 format!("ultradesk-rust-{v}-x86_64-nixos.nar.xz")
@@ -340,7 +345,8 @@ impl InstallTarget {
                             || name.contains("suse"))
                 }
                 Self::ArchPkg { arch } => {
-                    name.ends_with(".tar.zst") && (name.contains("arch") || name.contains(arch))
+                    is_arch_pacman_package_name(name)
+                        && (name.contains("arch") || name.contains(arch))
                 }
                 Self::MacOsApp { arch } => {
                     (name.ends_with(".dmg") || name.ends_with(".app.tar.gz"))
@@ -383,7 +389,7 @@ impl InstallTarget {
             let matches = match self {
                 Self::DebianDeb { .. } | Self::UbuntuDeb { .. } => name.ends_with(".deb"),
                 Self::FedoraRpm { .. } | Self::OpenSuseRpm { .. } => name.ends_with(".rpm"),
-                Self::ArchPkg { .. } => name.ends_with(".tar.zst"),
+                Self::ArchPkg { .. } => is_arch_pacman_package_name(name),
                 Self::MacOsApp { .. } => name.ends_with(".dmg") || name.ends_with(".app.tar.gz"),
                 Self::WindowsMsi { .. } => name.ends_with(".msi") && name.contains("-windows.msi"),
                 Self::WindowsZip { .. } => name.ends_with(".zip") && name.contains("-windows.zip"),
@@ -1572,7 +1578,7 @@ impl UpdateEngine {
                 let is_pacman_pkg = pkg_path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .map(|n| n.ends_with(".pkg.tar.zst") || n.ends_with(".pkg.tar.xz"))
+                    .map(is_arch_pacman_package_name)
                     .unwrap_or(false);
                 if !is_pacman_pkg {
                     return Err(format!(
@@ -1582,7 +1588,7 @@ impl UpdateEngine {
                 }
                 if is_root {
                     let status = Command::new("pacman")
-                        .args(["-U", "--noconfirm", "--"])
+                        .args(["-U", "--noconfirm", "--overwrite", ARCH_OVERWRITE_GLOBS, "--"])
                         .arg(pkg_path)
                         .status()
                         .map_err(|e| format!("Failed to spawn pacman: {}", e))?;
@@ -1592,7 +1598,14 @@ impl UpdateEngine {
                     Ok("Arch Linux package installed successfully".to_string())
                 } else if has_display && has_pkexec {
                     let status = Command::new("pkexec")
-                        .args(["pacman", "-U", "--noconfirm", "--"])
+                        .args([
+                            "pacman",
+                            "-U",
+                            "--noconfirm",
+                            "--overwrite",
+                            ARCH_OVERWRITE_GLOBS,
+                            "--",
+                        ])
                         .arg(pkg_path)
                         .status()
                         .map_err(|e| format!("Failed to spawn pkexec pacman: {}", e))?;
@@ -1986,7 +1999,7 @@ mod tests {
         };
         assert_eq!(
             apkg.match_asset_name("1.0.6"),
-            "ultradesk-rust-v1.0.6-x86_64-archlinux.tar.zst"
+            "ultradesk-rust-1.0.6-1-x86_64.pkg.tar.zst"
         );
 
         let nix = InstallTarget::NixOs;
@@ -2146,6 +2159,37 @@ mod tests {
             win_msi_exact.name,
             "ultradesk-rust-v1.1.2-x86_64-windows.msi"
         );
+
+        let arch_target = InstallTarget::ArchPkg {
+            arch: "x86_64".into(),
+        };
+        let arch_only_raw_tar = serde_json::json!([
+            {
+                "name": "ultradesk-rust-v1.2.1-x86_64-archlinux.tar.zst",
+                "browser_download_url": "http://127.0.0.1/downloads/raw.tar.zst",
+                "size": 4096
+            }
+        ]);
+        assert!(arch_target
+            .find_matching_asset(arch_only_raw_tar.as_array().unwrap(), "1.2.1")
+            .is_none());
+
+        let arch_assets = serde_json::json!([
+            {
+                "name": "ultradesk-rust-v1.2.2-x86_64-archlinux.tar.zst",
+                "browser_download_url": "http://127.0.0.1/downloads/raw.tar.zst",
+                "size": 4096
+            },
+            {
+                "name": "ultradesk-rust-1.2.2-1-x86_64.pkg.tar.zst",
+                "browser_download_url": "http://127.0.0.1/downloads/arch.pkg.tar.zst",
+                "size": 8192
+            }
+        ]);
+        let arch_exact = arch_target
+            .find_matching_asset(arch_assets.as_array().unwrap(), "1.2.2")
+            .unwrap();
+        assert_eq!(arch_exact.name, "ultradesk-rust-1.2.2-1-x86_64.pkg.tar.zst");
     }
 
     #[test]
