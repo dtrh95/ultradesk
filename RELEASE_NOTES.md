@@ -1,6 +1,6 @@
-## UltraDesk (Rust Edition) v1.2.1
+## UltraDesk (Rust Edition) v1.2.2
 
-Release **v1.2.1** of **UltraDesk (Rust Edition)** (`ultradesk-rust`) — Prioritize all keyboard shortcuts on Windows and Linux while UltraDesk is focused.
+Release **v1.2.2** of **UltraDesk (Rust Edition)** (`ultradesk-rust`) — Build real Arch Linux .pkg.tar.zst packages and fix Arch auto-updater.
 
 ---
 

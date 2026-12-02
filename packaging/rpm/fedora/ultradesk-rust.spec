@@ -1,5 +1,5 @@
 Name:           ultradesk-rust
-Version:        1.2.1
+Version:        1.2.2
 Release:        1%{?dist}
 Summary:        Remote desktop controller and host for Linux (Rust Edition)
 License:        MIT
@@ -66,7 +66,8 @@ elif [ $1 -eq 2 ]; then
 fi
 
 %changelog
-* Wed Dec 02 2026 Hieu Doan <dtrunghieu96@gmail.com> - 1.2.1-1
+* Wed Dec 02 2026 Hieu Doan <dtrunghieu96@gmail.com> - 1.2.2-1
+- Build real Arch Linux .pkg.tar.zst packages and fix Arch auto-updater
 - Prioritize all keyboard shortcuts on Windows and Linux while UltraDesk is focused
 - Add Windows MSI installer, auto-reconnect on drop, background system tray mode, and focused Windows key capture
 - Hide popup console window on Windows GUI launch while preserving CLI and MCP stdio
