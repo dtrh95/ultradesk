@@ -1,6 +1,7 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  effect,
   inject,
   OnDestroy,
   OnInit,
@@ -56,10 +57,37 @@ export class AppComponent implements OnInit, OnDestroy {
 
   protected readonly facade = inject(UltraDeskSessionFacade);
   private lastCtrlCSent = 0;
+  private destroyed = false;
+
+  constructor() {
+    effect(() => {
+      this.facade.store.overlay();
+      this.syncLocalUiActive();
+    });
+  }
+
+  private syncLocalUiActive(): void {
+    const active =
+      this.facade.store.overlay() !== 'none' || isEditableElement(document.activeElement);
+    this.facade.notifyLocalUiActive(active);
+  }
+
+  private readonly focusInHandler = (): void => {
+    this.syncLocalUiActive();
+  };
+
+  private readonly focusOutHandler = (): void => {
+    queueMicrotask(() => {
+      if (!this.destroyed) {
+        this.syncLocalUiActive();
+      }
+    });
+  };
 
   private readonly keyDownHandler = (event: KeyboardEvent): void => {
     if (event.key === 'Escape' && this.facade.store.overlay() !== 'none') {
       event.preventDefault();
+      event.stopPropagation();
       if (this.facade.store.overlay() === 'update') {
         const st = this.facade.store.updateStatus()?.state;
         if (st !== 'downloading' && st !== 'applying') {
@@ -70,11 +98,18 @@ export class AppComponent implements OnInit, OnDestroy {
       }
       return;
     }
-    if (isEditableElement(event.target)) {
+    if (this.facade.store.overlay() !== 'none' || isEditableElement(event.target)) {
       return;
     }
-    if (event.key === 'F9' && !event.ctrlKey && !event.altKey && !event.metaKey) {
+    if (
+      event.key === 'F9' &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.metaKey
+    ) {
       event.preventDefault();
+      event.stopPropagation();
       this.facade.cycleRemoteMonitor();
       return;
     }
@@ -83,6 +118,7 @@ export class AppComponent implements OnInit, OnDestroy {
       return;
     }
     event.preventDefault();
+    event.stopPropagation();
     if (event.ctrlKey && vk !== 17 && !this.facade.isKeyHeld(17)) {
       this.facade.pressKey(17);
     }
@@ -92,7 +128,19 @@ export class AppComponent implements OnInit, OnDestroy {
     if (event.altKey && vk !== 18 && !this.facade.isKeyHeld(18)) {
       this.facade.pressKey(18);
     }
-    if ((vk === 16 || vk === 17 || vk === 18) && this.facade.isKeyHeld(vk)) {
+    if (
+      event.metaKey &&
+      vk !== 91 &&
+      vk !== 92 &&
+      !this.facade.isKeyHeld(91) &&
+      !this.facade.isKeyHeld(92)
+    ) {
+      this.facade.pressKey(91);
+    }
+    if (
+      (vk === 16 || vk === 17 || vk === 18 || vk === 91 || vk === 92) &&
+      this.facade.isKeyHeld(vk)
+    ) {
       return;
     }
     if (event.repeat && (event.ctrlKey || event.altKey || event.metaKey)) {
@@ -105,12 +153,16 @@ export class AppComponent implements OnInit, OnDestroy {
   };
 
   private readonly keyUpHandler = (event: KeyboardEvent): void => {
-    if (isEditableElement(event.target) && !this.facade.hasAnyHeldKeys()) {
+    if (
+      (this.facade.store.overlay() !== 'none' || isEditableElement(event.target)) &&
+      !this.facade.hasAnyHeldKeys()
+    ) {
       return;
     }
     const vk = resolveVirtualKeyCode(event);
-    if (vk !== null) {
+    if (vk !== null && this.facade.isKeyHeld(vk)) {
       event.preventDefault();
+      event.stopPropagation();
       this.facade.releaseKey(vk);
     }
     if (!event.ctrlKey && vk !== 17 && this.facade.isKeyHeld(17)) {
@@ -122,10 +174,16 @@ export class AppComponent implements OnInit, OnDestroy {
     if (!event.altKey && vk !== 18 && this.facade.isKeyHeld(18)) {
       this.facade.releaseKey(18);
     }
+    if (!event.metaKey && vk !== 91 && this.facade.isKeyHeld(91)) {
+      this.facade.releaseKey(91);
+    }
+    if (!event.metaKey && vk !== 92 && this.facade.isKeyHeld(92)) {
+      this.facade.releaseKey(92);
+    }
   };
 
   private readonly copyHandler = (event: ClipboardEvent): void => {
-    if (isEditableElement(event.target)) {
+    if (this.facade.store.overlay() !== 'none' || isEditableElement(event.target)) {
       return;
     }
     const sel = typeof window.getSelection === 'function' ? String(window.getSelection()) : '';
@@ -156,17 +214,23 @@ export class AppComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.facade.initialize();
+    this.syncLocalUiActive();
     window.addEventListener('keydown', this.keyDownHandler, true);
     window.addEventListener('keyup', this.keyUpHandler, true);
     window.addEventListener('copy', this.copyHandler, true);
+    window.addEventListener('focusin', this.focusInHandler, true);
+    window.addEventListener('focusout', this.focusOutHandler, true);
     window.addEventListener('blur', this.blurHandler);
     window.addEventListener('resize', this.resizeHandler);
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     window.removeEventListener('keydown', this.keyDownHandler, true);
     window.removeEventListener('keyup', this.keyUpHandler, true);
     window.removeEventListener('copy', this.copyHandler, true);
+    window.removeEventListener('focusin', this.focusInHandler, true);
+    window.removeEventListener('focusout', this.focusOutHandler, true);
     window.removeEventListener('blur', this.blurHandler);
     window.removeEventListener('resize', this.resizeHandler);
   }

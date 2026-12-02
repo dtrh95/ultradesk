@@ -64,6 +64,7 @@ export class UltraDeskSessionFacade {
   private canvasEl: HTMLCanvasElement | null = null;
   private canvasCtx: CanvasRenderingContext2D | null = null;
   private onPopoverLayoutHook: (() => void) | null = null;
+  private lastReportedLocalUiActive: boolean | null = null;
 
   initialize(): void {
     this.ipc.registerGlobalBridge({
@@ -143,6 +144,18 @@ export class UltraDeskSessionFacade {
 
   focusScreen(): void {
     this.canvasEl?.focus();
+  }
+
+  notifyLocalUiActive(active: boolean): void {
+    const next = Boolean(active);
+    if (this.lastReportedLocalUiActive === next) {
+      return;
+    }
+    this.lastReportedLocalUiActive = next;
+    if (next) {
+      this.releaseAllInputs();
+    }
+    this.ipc.postMessage({ action: 'SetLocalUiActive', payload: next });
   }
 
   hideNotice(): void {
@@ -946,9 +959,13 @@ export class UltraDeskSessionFacade {
       }
 
       if (!this.initialConnectCheckDone) {
-        this.initialConnectCheckDone = true;
-        if (s.state === 'connected' && s.frames > 0 && this.store.overlay() === 'connect') {
-          this.setOverlay('none');
+        if (s.state === 'connected' && s.frames > 0) {
+          this.initialConnectCheckDone = true;
+          if (this.store.overlay() === 'connect') {
+            this.setOverlay('none');
+          }
+        } else if (s.state === 'disconnected' && !s.reconnecting) {
+          this.initialConnectCheckDone = true;
         }
       }
 

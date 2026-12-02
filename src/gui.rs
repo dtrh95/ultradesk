@@ -288,8 +288,17 @@ pub enum ToolbarAction {
     HideToTray,
     SetMinimizeToTray(bool),
     QuitApplication,
+    SetLocalUiActive(bool),
     #[serde(rename = "input", alias = "Input")]
     Input(crate::input::InputEvent),
+}
+
+pub fn should_capture_host_shortcuts(
+    window_focused: bool,
+    session_connected: bool,
+    local_ui_active: bool,
+) -> bool {
+    window_focused && session_connected && !local_ui_active
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,7 +381,6 @@ enum UserEvent {
     MenuEvent(muda::MenuEvent),
     TrayEvent(tray_icon::TrayIconEvent),
     ExitRequested,
-    #[cfg(not(target_os = "linux"))]
     Tick,
 }
 
@@ -421,11 +429,47 @@ pub fn launch_native_gui(
 }
 
 #[cfg(all(feature = "gui", target_os = "linux"))]
+fn sync_linux_keyboard_grab(
+    window: &tao::window::Window,
+    keyboard_grabbed: &mut bool,
+    want_grab: bool,
+) {
+    use gtk::prelude::{SeatExt, WidgetExt};
+    use tao::platform::unix::WindowExtUnix;
+
+    if want_grab == *keyboard_grabbed {
+        return;
+    }
+    let gtk_win = window.gtk_window();
+    let Some(seat) = gtk_win.display().default_seat() else {
+        *keyboard_grabbed = false;
+        return;
+    };
+    if want_grab {
+        if let Some(gdk_win) = gtk_win.window() {
+            let status = seat.grab(
+                &gdk_win,
+                gtk::gdk::SeatCapabilities::KEYBOARD,
+                true,
+                None,
+                None,
+                None,
+            );
+            *keyboard_grabbed = status == gtk::gdk::GrabStatus::Success;
+        }
+    } else {
+        seat.ungrab();
+        *keyboard_grabbed = false;
+    }
+}
+
+#[cfg(all(feature = "gui", target_os = "linux"))]
 fn run_native_gui_inner(
     config: GuiConfig,
     session: ControlSession,
     shutdown: Arc<AtomicBool>,
 ) -> GuiLaunchOutcome {
+    use gtk::prelude::{CssProviderExt, GtkWindowExt};
     use std::rc::Rc;
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
     use tao::platform::run_return::EventLoopExtRunReturn;
@@ -437,7 +481,6 @@ fn run_native_gui_inner(
         return GuiLaunchOutcome::FallbackToBrowser(format!("failed to initialize GTK: {}", e));
     }
 
-    use gtk::prelude::CssProviderExt;
     let css_provider = gtk::CssProvider::new();
     let _ = css_provider.load_from_data(
         b"menubar, menubar menuitem, menu, menuitem { font-family: 'Host Grotesk', 'Noto Sans', 'Cantarell', sans-serif; font-size: 13px; font-weight: 500; padding: 4px 8px; } menubar { background-color: #21252b; border-bottom: 1px solid rgba(171, 178, 191, 0.14); color: #e5e9f0; } menubar menuitem:hover, menuitem:hover { background-color: #2c313c; color: #ffffff; } menu { background-color: #21252b; border: 1px solid rgba(171, 178, 191, 0.18); padding: 4px 0; }",
@@ -571,11 +614,15 @@ fn run_native_gui_inner(
             }
         }
 
+        let _ = timeout_proxy.send_event(UserEvent::Tick);
         gtk::glib::ControlFlow::Continue
     });
 
     let webview_loop = webview.clone();
     let window_loop = &window;
+    let mut window_focused = false;
+    let mut local_ui_active = true;
+    let mut keyboard_grabbed = false;
 
     event_loop.run_return(|event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -590,62 +637,131 @@ fn run_native_gui_inner(
                     shutdown.load(Ordering::SeqCst),
                 ) {
                     CloseDisposition::HideToTray => {
+                        window_focused = false;
+                        sync_linux_keyboard_grab(window_loop, &mut keyboard_grabbed, false);
                         window_loop.set_visible(false);
                     }
                     CloseDisposition::ExitApplication => {
+                        window_focused = false;
+                        sync_linux_keyboard_grab(window_loop, &mut keyboard_grabbed, false);
                         *control_flow = ControlFlow::Exit;
                     }
                 }
             }
-            tao::event::Event::UserEvent(user_event) => {
-                match user_event {
-                    UserEvent::ExitRequested => {
-                        *control_flow = ControlFlow::Exit;
+            tao::event::Event::WindowEvent {
+                event: tao::event::WindowEvent::Focused(focused),
+                ..
+            } => {
+                window_focused = focused;
+                sync_linux_keyboard_grab(
+                    window_loop,
+                    &mut keyboard_grabbed,
+                    should_capture_host_shortcuts(
+                        window_focused,
+                        session.is_connected(),
+                        local_ui_active,
+                    ),
+                );
+            }
+            tao::event::Event::UserEvent(user_event) => match user_event {
+                UserEvent::ExitRequested => {
+                    window_focused = false;
+                    sync_linux_keyboard_grab(window_loop, &mut keyboard_grabbed, false);
+                    *control_flow = ControlFlow::Exit;
+                }
+                UserEvent::TrayEvent(tray_event) => {
+                    if is_tray_restore_event(&tray_event) {
+                        show_and_focus_window(window_loop);
+                        window_focused = window_loop.gtk_window().is_active();
+                        sync_linux_keyboard_grab(
+                            window_loop,
+                            &mut keyboard_grabbed,
+                            should_capture_host_shortcuts(
+                                window_focused,
+                                session.is_connected(),
+                                local_ui_active,
+                            ),
+                        );
                     }
-                    UserEvent::TrayEvent(tray_event) => {
-                        if is_tray_restore_event(&tray_event) {
-                            show_and_focus_window(window_loop);
+                }
+                UserEvent::Tick => {
+                    window_focused = window_loop.is_visible() && window_loop.gtk_window().is_active();
+                    sync_linux_keyboard_grab(
+                        window_loop,
+                        &mut keyboard_grabbed,
+                        should_capture_host_shortcuts(
+                            window_focused,
+                            session.is_connected(),
+                            local_ui_active,
+                        ),
+                    );
+                }
+                UserEvent::IpcMessage(msg) => {
+                    if let Ok(action) = serde_json::from_str::<ToolbarAction>(&msg) {
+                        if let ToolbarAction::SetLocalUiActive(active) = action {
+                            local_ui_active = active;
                         }
-                    }
-                    UserEvent::IpcMessage(msg) => {
-                        if let Ok(action) = serde_json::from_str::<ToolbarAction>(&msg) {
-                            dispatch_toolbar_action(
-                                action,
-                                window_loop,
-                                &webview_loop,
-                                &session,
-                                control_flow,
-                                true,
+                        dispatch_toolbar_action(
+                            action,
+                            window_loop,
+                            &webview_loop,
+                            &session,
+                            control_flow,
+                            true,
+                        );
+                        window_focused =
+                            window_loop.is_visible() && window_loop.gtk_window().is_active();
+                        let want_grab = *control_flow != ControlFlow::Exit
+                            && should_capture_host_shortcuts(
+                                window_focused,
+                                session.is_connected(),
+                                local_ui_active,
                             );
-                        } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg) {
-                            if val.get("action").and_then(|a| a.as_str()) == Some("input") {
-                                if let Some(event_val) = val.get("payload").or_else(|| val.get("event")) {
-                                    if let Ok(event) = serde_json::from_value::<crate::input::InputEvent>(event_val.clone()) {
-                                        let _ = session.send_input(event);
-                                    }
+                        sync_linux_keyboard_grab(window_loop, &mut keyboard_grabbed, want_grab);
+                    } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg) {
+                        if val.get("action").and_then(|a| a.as_str()) == Some("input") {
+                            if let Some(event_val) = val.get("payload").or_else(|| val.get("event")) {
+                                if let Ok(event) =
+                                    serde_json::from_value::<crate::input::InputEvent>(
+                                        event_val.clone(),
+                                    )
+                                {
+                                    let _ = session.send_input(event);
                                 }
                             }
                         }
                     }
-                    UserEvent::MenuEvent(menu_event) => {
-                        let id_str: &str = menu_event.id.as_ref();
-                        if let Some(action) = menu_id_to_action(id_str) {
-                            dispatch_toolbar_action(
-                                action,
-                                window_loop,
-                                &webview_loop,
-                                &session,
-                                control_flow,
-                                false,
+                }
+                UserEvent::MenuEvent(menu_event) => {
+                    let id_str: &str = menu_event.id.as_ref();
+                    if let Some(action) = menu_id_to_action(id_str) {
+                        dispatch_toolbar_action(
+                            action,
+                            window_loop,
+                            &webview_loop,
+                            &session,
+                            control_flow,
+                            false,
+                        );
+                        window_focused =
+                            window_loop.is_visible() && window_loop.gtk_window().is_active();
+                        let want_grab = *control_flow != ControlFlow::Exit
+                            && should_capture_host_shortcuts(
+                                window_focused,
+                                session.is_connected(),
+                                local_ui_active,
                             );
-                        }
+                        sync_linux_keyboard_grab(window_loop, &mut keyboard_grabbed, want_grab);
                     }
                 }
-            }
+            },
             _ => {}
         }
     });
 
+    if keyboard_grabbed {
+        sync_linux_keyboard_grab(window_loop, &mut keyboard_grabbed, false);
+    }
     drop(tray_icon);
     shutdown.store(true, Ordering::SeqCst);
     session.disconnect();
@@ -702,6 +818,23 @@ fn resolve_webview_data_dir() -> Option<PathBuf> {
 }
 
 #[cfg(all(feature = "gui", not(target_os = "linux")))]
+fn sync_win_capture(
+    win_key_hook: Option<&crate::windows::WindowsKeyCaptureHook>,
+    last_capture_enabled: &mut Option<bool>,
+    visible: bool,
+    session_connected: bool,
+    local_ui_active: bool,
+) {
+    let enabled = should_capture_host_shortcuts(visible, session_connected, local_ui_active);
+    if *last_capture_enabled != Some(enabled) {
+        *last_capture_enabled = Some(enabled);
+        if let Some(hook) = win_key_hook {
+            hook.set_capture_enabled(enabled);
+        }
+    }
+}
+
+#[cfg(all(feature = "gui", not(target_os = "linux")))]
 fn run_native_gui_inner(
     config: GuiConfig,
     session: ControlSession,
@@ -749,6 +882,12 @@ fn run_native_gui_inner(
             let body = req.into_body();
             let _ = ipc_proxy.send_event(UserEvent::IpcMessage(body));
         });
+
+    #[cfg(target_os = "windows")]
+    let webview_builder = {
+        use wry::WebViewBuilderExtWindows;
+        webview_builder.with_browser_accelerator_keys(false)
+    };
 
     let webview = match webview_builder.build(&window) {
         Ok(wv) => Rc::new(wv),
@@ -833,6 +972,8 @@ fn run_native_gui_inner(
     let webview_loop = webview.clone();
     let window_loop = &window;
     let mut hook_tick_counter: u32 = 0;
+    let mut local_ui_active = true;
+    let mut last_capture_enabled: Option<bool> = None;
 
     event_loop.run_return(|event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -850,6 +991,13 @@ fn run_native_gui_inner(
                         if let Some(ref hook) = win_key_hook {
                             hook.release_all_held();
                         }
+                        sync_win_capture(
+                            win_key_hook.as_ref(),
+                            &mut last_capture_enabled,
+                            false,
+                            session.is_connected(),
+                            local_ui_active,
+                        );
                         window_loop.set_visible(false);
                     }
                     CloseDisposition::ExitApplication => {
@@ -864,6 +1012,13 @@ fn run_native_gui_inner(
                 if let Some(ref hook) = win_key_hook {
                     hook.promote_to_front();
                 }
+                sync_win_capture(
+                    win_key_hook.as_ref(),
+                    &mut last_capture_enabled,
+                    window_loop.is_visible(),
+                    session.is_connected(),
+                    local_ui_active,
+                );
             }
             tao::event::Event::WindowEvent {
                 event: tao::event::WindowEvent::Focused(false),
@@ -883,6 +1038,13 @@ fn run_native_gui_inner(
                         if let Some(ref hook) = win_key_hook {
                             hook.promote_to_front();
                         }
+                        sync_win_capture(
+                            win_key_hook.as_ref(),
+                            &mut last_capture_enabled,
+                            window_loop.is_visible(),
+                            session.is_connected(),
+                            local_ui_active,
+                        );
                     }
                 }
                 UserEvent::Tick => {
@@ -896,6 +1058,13 @@ fn run_native_gui_inner(
                             hook.promote_to_front();
                         }
                     }
+                    sync_win_capture(
+                        win_key_hook.as_ref(),
+                        &mut last_capture_enabled,
+                        window_loop.is_visible(),
+                        session.is_connected(),
+                        local_ui_active,
+                    );
                     if let Some(ref path) = viewer_path {
                         if let Ok(metadata) = std::fs::metadata(path) {
                             if let Ok(mtime) = metadata.modified() {
@@ -914,6 +1083,9 @@ fn run_native_gui_inner(
                 }
                 UserEvent::IpcMessage(msg) => {
                     if let Ok(action) = serde_json::from_str::<ToolbarAction>(&msg) {
+                        if let ToolbarAction::SetLocalUiActive(active) = action {
+                            local_ui_active = active;
+                        }
                         dispatch_toolbar_action(
                             action,
                             window_loop,
@@ -921,6 +1093,13 @@ fn run_native_gui_inner(
                             &session,
                             control_flow,
                             true,
+                        );
+                        sync_win_capture(
+                            win_key_hook.as_ref(),
+                            &mut last_capture_enabled,
+                            *control_flow != ControlFlow::Exit && window_loop.is_visible(),
+                            session.is_connected(),
+                            local_ui_active,
                         );
                     } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg) {
                         if val.get("action").and_then(|a| a.as_str()) == Some("input") {
@@ -947,6 +1126,13 @@ fn run_native_gui_inner(
                             &session,
                             control_flow,
                             false,
+                        );
+                        sync_win_capture(
+                            win_key_hook.as_ref(),
+                            &mut last_capture_enabled,
+                            *control_flow != ControlFlow::Exit && window_loop.is_visible(),
+                            session.is_connected(),
+                            local_ui_active,
                         );
                     }
                 }
@@ -1069,6 +1255,7 @@ fn dispatch_toolbar_action(
         ToolbarAction::QuitApplication => {
             *control_flow = tao::event_loop::ControlFlow::Exit;
         }
+        ToolbarAction::SetLocalUiActive(_) => {}
         ToolbarAction::Input(ref event) => {
             let _ = session.send_input(event.clone());
         }
@@ -1309,5 +1496,27 @@ mod tests {
             resolve_webview_data_dir_from(None, None, None, &fallback_tmp),
             fallback_tmp.join("ultradesk-rust-webview2")
         );
+    }
+
+    #[test]
+    fn test_should_capture_host_shortcuts_truth_table() {
+        assert!(should_capture_host_shortcuts(true, true, false));
+        assert!(!should_capture_host_shortcuts(false, true, false));
+        assert!(!should_capture_host_shortcuts(true, false, false));
+        assert!(!should_capture_host_shortcuts(true, true, true));
+        assert!(!should_capture_host_shortcuts(false, false, false));
+        assert!(!should_capture_host_shortcuts(false, false, true));
+    }
+
+    #[test]
+    fn test_toolbar_action_set_local_ui_active_serde_roundtrip() {
+        for active in [true, false] {
+            let action = ToolbarAction::SetLocalUiActive(active);
+            let json = serde_json::to_string(&action).unwrap();
+            let expected = format!(r#"{{"action":"SetLocalUiActive","payload":{active}}}"#);
+            assert_eq!(json, expected);
+            let parsed: ToolbarAction = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, action);
+        }
     }
 }

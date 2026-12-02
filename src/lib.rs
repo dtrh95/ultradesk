@@ -1239,6 +1239,8 @@ mod tests {
             ToolbarAction::SetMinimizeToTray(true),
             ToolbarAction::SetMinimizeToTray(false),
             ToolbarAction::QuitApplication,
+            ToolbarAction::SetLocalUiActive(true),
+            ToolbarAction::SetLocalUiActive(false),
             ToolbarAction::Input(crate::input::InputEvent::default()),
         ];
 

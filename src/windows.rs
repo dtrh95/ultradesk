@@ -3,32 +3,36 @@ use std::path::Path;
 
 pub const VK_LWIN: u32 = 0x5B;
 pub const VK_RWIN: u32 = 0x5C;
+pub const VK_F9: u32 = 0x78;
+pub const VK_PACKET_U32: u32 = 0xE7;
 
 fn is_modifier_vk(vk_code: u32) -> bool {
     matches!(vk_code, 0x10..=0x12 | 0xA0..=0xA5 | VK_LWIN | VK_RWIN)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WinKeyAction {
+pub enum KeyCaptureAction {
     PassThrough,
     SwallowOnly,
     SwallowAndForward { vk: i32, down: bool },
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct WinKeyHookMachine {
-    lwin_swallowed: bool,
-    rwin_swallowed: bool,
-    held_combo_keys: Vec<u32>,
+pub struct KeyCaptureMachine {
+    held_keys: Vec<u32>,
 }
 
-impl WinKeyHookMachine {
+impl KeyCaptureMachine {
     pub fn new() -> Self {
         Self::default()
     }
 
     pub fn has_active_capture(&self) -> bool {
-        self.lwin_swallowed || self.rwin_swallowed || !self.held_combo_keys.is_empty()
+        !self.held_keys.is_empty()
+    }
+
+    pub fn has_held_modifier(&self) -> bool {
+        self.held_keys.iter().any(|&vk| is_modifier_vk(vk))
     }
 
     pub fn on_key_event(
@@ -37,99 +41,75 @@ impl WinKeyHookMachine {
         down: bool,
         injected: bool,
         app_focused: bool,
-        session_connected: bool,
-    ) -> WinKeyAction {
-        if injected {
-            return WinKeyAction::PassThrough;
+        capture_enabled: bool,
+    ) -> KeyCaptureAction {
+        if injected || vk_code == 0 || vk_code > 255 || vk_code == VK_PACKET_U32 {
+            return KeyCaptureAction::PassThrough;
         }
-        if vk_code == VK_LWIN || vk_code == VK_RWIN {
-            let slot = if vk_code == VK_LWIN {
-                &mut self.lwin_swallowed
-            } else {
-                &mut self.rwin_swallowed
-            };
-            return if down {
-                if !app_focused {
-                    WinKeyAction::PassThrough
-                } else if *slot {
-                    WinKeyAction::SwallowOnly
-                } else {
-                    *slot = true;
-                    if session_connected {
-                        WinKeyAction::SwallowAndForward {
-                            vk: vk_code as i32,
-                            down: true,
-                        }
-                    } else {
-                        WinKeyAction::SwallowOnly
-                    }
-                }
-            } else if *slot {
-                *slot = false;
-                if session_connected {
-                    WinKeyAction::SwallowAndForward {
-                        vk: vk_code as i32,
-                        down: false,
-                    }
-                } else {
-                    WinKeyAction::SwallowOnly
-                }
-            } else {
-                WinKeyAction::PassThrough
-            };
-        }
-
         if down {
-            if !(self.lwin_swallowed || self.rwin_swallowed) {
-                return WinKeyAction::PassThrough;
+            if !app_focused || !capture_enabled {
+                return KeyCaptureAction::PassThrough;
             }
-            if vk_code > 255 {
-                return WinKeyAction::SwallowOnly;
+            if vk_code == VK_F9 && !self.has_held_modifier() {
+                return KeyCaptureAction::PassThrough;
             }
-            if self.held_combo_keys.contains(&vk_code) {
+            if self.held_keys.contains(&vk_code) {
                 if is_modifier_vk(vk_code) {
-                    return WinKeyAction::SwallowOnly;
+                    return KeyCaptureAction::SwallowOnly;
                 }
             } else {
-                self.held_combo_keys.push(vk_code);
+                self.held_keys.push(vk_code);
             }
-            if session_connected {
-                WinKeyAction::SwallowAndForward {
-                    vk: vk_code as i32,
-                    down: true,
-                }
-            } else {
-                WinKeyAction::SwallowOnly
+            KeyCaptureAction::SwallowAndForward {
+                vk: vk_code as i32,
+                down: true,
             }
-        } else if let Some(pos) = self.held_combo_keys.iter().position(|&k| k == vk_code) {
-            self.held_combo_keys.remove(pos);
-            if session_connected {
-                WinKeyAction::SwallowAndForward {
-                    vk: vk_code as i32,
-                    down: false,
-                }
-            } else {
-                WinKeyAction::SwallowOnly
+        } else if let Some(pos) = self.held_keys.iter().position(|&k| k == vk_code) {
+            self.held_keys.remove(pos);
+            KeyCaptureAction::SwallowAndForward {
+                vk: vk_code as i32,
+                down: false,
             }
         } else {
-            WinKeyAction::PassThrough
+            KeyCaptureAction::PassThrough
         }
     }
 
-    pub fn on_focus_lost(&mut self) -> Vec<i32> {
-        let mut released = Vec::new();
-        for vk in std::mem::take(&mut self.held_combo_keys).into_iter().rev() {
-            released.push(vk as i32);
-        }
-        if self.rwin_swallowed {
-            self.rwin_swallowed = false;
-            released.push(VK_RWIN as i32);
-        }
-        if self.lwin_swallowed {
-            self.lwin_swallowed = false;
-            released.push(VK_LWIN as i32);
-        }
-        released
+    pub fn release_all(&mut self) -> Vec<i32> {
+        std::mem::take(&mut self.held_keys)
+            .into_iter()
+            .rev()
+            .map(|vk| vk as i32)
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookControlCommand {
+    Reinstall,
+    FocusLost,
+    ReleaseAll,
+    SetCaptureEnabled(bool),
+}
+
+pub fn format_hook_control_command(cmd: HookControlCommand) -> &'static str {
+    match cmd {
+        HookControlCommand::Reinstall => "R\n",
+        HookControlCommand::FocusLost => "F\n",
+        HookControlCommand::ReleaseAll => "A\n",
+        HookControlCommand::SetCaptureEnabled(true) => "C 1\n",
+        HookControlCommand::SetCaptureEnabled(false) => "C 0\n",
+    }
+}
+
+pub fn parse_hook_control_command(line: &str) -> Option<HookControlCommand> {
+    match line.trim() {
+        "R" => Some(HookControlCommand::Reinstall),
+        "F" => Some(HookControlCommand::FocusLost),
+        "A" => Some(HookControlCommand::ReleaseAll),
+        "C 1" => Some(HookControlCommand::SetCaptureEnabled(true)),
+        "C 0" => Some(HookControlCommand::SetCaptureEnabled(false)),
+        _ => None,
     }
 }
 
@@ -401,6 +381,8 @@ impl WindowsKeyCaptureHook {
     pub fn on_focus_lost(&self) {}
 
     pub fn release_all_held(&self) {}
+
+    pub fn set_capture_enabled(&self, _enabled: bool) {}
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1470,11 +1452,12 @@ mod win32 {
     struct ActiveWinKeyHook {
         target_hwnd: isize,
         tx: std::sync::mpsc::Sender<(i32, bool, bool)>,
-        machine: super::WinKeyHookMachine,
+        machine: super::KeyCaptureMachine,
     }
 
-    static WIN_COMBO_ACTIVE: std::sync::atomic::AtomicBool =
+    static CAPTURE_ENABLED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+    static HAS_HELD_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     static WIN_KEY_HOOK_STATE: std::sync::OnceLock<std::sync::Mutex<Option<ActiveWinKeyHook>>> =
         std::sync::OnceLock::new();
@@ -1508,7 +1491,11 @@ mod win32 {
         w_param: usize,
         l_param: isize,
     ) -> isize {
-        if n_code >= 0 && l_param != 0 {
+        if n_code >= 0
+            && l_param != 0
+            && (CAPTURE_ENABLED.load(std::sync::atomic::Ordering::Acquire)
+                || HAS_HELD_KEYS.load(std::sync::atomic::Ordering::Acquire))
+        {
             let key_state = match w_param {
                 WM_KEYDOWN_HOOK => Some((true, false)),
                 WM_SYSKEYDOWN_HOOK => Some((true, true)),
@@ -1518,31 +1505,30 @@ mod win32 {
             };
             if let Some((down, system)) = key_state {
                 let info = &*(l_param as *const KbdLlHookStruct);
-                let is_win_key = info.vk_code == super::VK_LWIN || info.vk_code == super::VK_RWIN;
-                if is_win_key || WIN_COMBO_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
-                    let self_injected = (info.flags & LLKHF_INJECTED) != 0
-                        && info.dw_extra_info == ULTRADESK_INJECTED_EXTRA_INFO;
-                    if let Ok(mut guard) = win_key_hook_slot().try_lock() {
-                        if let Some(ref mut state) = *guard {
-                            let focused = is_target_hwnd_focused(state.target_hwnd);
-                            let action = state.machine.on_key_event(
-                                info.vk_code,
-                                down,
-                                self_injected,
-                                focused,
-                                true,
-                            );
-                            WIN_COMBO_ACTIVE.store(
-                                state.machine.has_active_capture(),
-                                std::sync::atomic::Ordering::Release,
-                            );
-                            match action {
-                                super::WinKeyAction::PassThrough => {}
-                                super::WinKeyAction::SwallowOnly => return 1,
-                                super::WinKeyAction::SwallowAndForward { vk, down } => {
-                                    let _ = state.tx.send((vk, down, system));
-                                    return 1;
-                                }
+                let self_injected = (info.flags & LLKHF_INJECTED) != 0
+                    && info.dw_extra_info == ULTRADESK_INJECTED_EXTRA_INFO;
+                if let Ok(mut guard) = win_key_hook_slot().try_lock() {
+                    if let Some(ref mut state) = *guard {
+                        let focused = is_target_hwnd_focused(state.target_hwnd);
+                        let capture_enabled =
+                            CAPTURE_ENABLED.load(std::sync::atomic::Ordering::Acquire);
+                        let action = state.machine.on_key_event(
+                            info.vk_code,
+                            down,
+                            self_injected,
+                            focused,
+                            capture_enabled,
+                        );
+                        HAS_HELD_KEYS.store(
+                            state.machine.has_active_capture(),
+                            std::sync::atomic::Ordering::Release,
+                        );
+                        match action {
+                            super::KeyCaptureAction::PassThrough => {}
+                            super::KeyCaptureAction::SwallowOnly => return 1,
+                            super::KeyCaptureAction::SwallowAndForward { vk, down } => {
+                                let _ = state.tx.send((vk, down, system));
+                                return 1;
                             }
                         }
                     }
@@ -1558,8 +1544,8 @@ mod win32 {
                 if only_if_unfocused && unsafe { is_target_hwnd_focused(state.target_hwnd) } {
                     return;
                 }
-                let released = state.machine.on_focus_lost();
-                WIN_COMBO_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+                let released = state.machine.release_all();
+                HAS_HELD_KEYS.store(false, std::sync::atomic::Ordering::Release);
                 for vk in released {
                     let _ = state.tx.send((vk, false, false));
                 }
@@ -1590,9 +1576,10 @@ mod win32 {
             *guard = Some(ActiveWinKeyHook {
                 target_hwnd,
                 tx,
-                machine: super::WinKeyHookMachine::new(),
+                machine: super::KeyCaptureMachine::new(),
             });
-            WIN_COMBO_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+            CAPTURE_ENABLED.store(false, std::sync::atomic::Ordering::Release);
+            HAS_HELD_KEYS.store(false, std::sync::atomic::Ordering::Release);
         }
 
         unsafe {
@@ -1630,13 +1617,21 @@ mod win32 {
                     let Ok(cmd) = line else {
                         break;
                     };
-                    match cmd.trim() {
-                        "R" => {
+                    match super::parse_hook_control_command(&cmd) {
+                        Some(super::HookControlCommand::Reinstall) => {
                             let _ = PostThreadMessageW(main_tid, WM_APP_REINSTALL_HOOK, 0, 0);
                         }
-                        "F" => helper_release_held(true),
-                        "A" => helper_release_held(false),
-                        _ => {}
+                        Some(super::HookControlCommand::FocusLost) => helper_release_held(true),
+                        Some(super::HookControlCommand::ReleaseAll) => helper_release_held(false),
+                        Some(super::HookControlCommand::SetCaptureEnabled(true)) => {
+                            CAPTURE_ENABLED.store(true, std::sync::atomic::Ordering::Release);
+                            let _ = PostThreadMessageW(main_tid, WM_APP_REINSTALL_HOOK, 0, 0);
+                        }
+                        Some(super::HookControlCommand::SetCaptureEnabled(false)) => {
+                            CAPTURE_ENABLED.store(false, std::sync::atomic::Ordering::Release);
+                            helper_release_held(false);
+                        }
+                        None => {}
                     }
                 }
                 let _ = PostThreadMessageW(main_tid, WM_QUIT_MSG, 0, 0);
@@ -1644,7 +1639,7 @@ mod win32 {
 
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 if msg.hwnd.is_null() && msg.message == WM_APP_REINSTALL_HOOK {
-                    if !WIN_COMBO_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+                    if !HAS_HELD_KEYS.load(std::sync::atomic::Ordering::Acquire) {
                         let _ = UnhookWindowsHookEx(hhook);
                         hhook = SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard_proc, hmod, 0);
                         if hhook.is_null() {
@@ -1664,7 +1659,8 @@ mod win32 {
         if let Ok(mut guard) = win_key_hook_slot().lock() {
             *guard = None;
         }
-        WIN_COMBO_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+        CAPTURE_ENABLED.store(false, std::sync::atomic::Ordering::Release);
+        HAS_HELD_KEYS.store(false, std::sync::atomic::Ordering::Release);
         0
     }
 
@@ -1732,15 +1728,31 @@ mod win32 {
         }
 
         pub fn promote_to_front(&self) {
-            self.send_cmd(b"R\n");
+            self.send_cmd(
+                super::format_hook_control_command(super::HookControlCommand::Reinstall).as_bytes(),
+            );
         }
 
         pub fn on_focus_lost(&self) {
-            self.send_cmd(b"F\n");
+            self.send_cmd(
+                super::format_hook_control_command(super::HookControlCommand::FocusLost).as_bytes(),
+            );
         }
 
         pub fn release_all_held(&self) {
-            self.send_cmd(b"A\n");
+            self.send_cmd(
+                super::format_hook_control_command(super::HookControlCommand::ReleaseAll)
+                    .as_bytes(),
+            );
+        }
+
+        pub fn set_capture_enabled(&self, enabled: bool) {
+            self.send_cmd(
+                super::format_hook_control_command(super::HookControlCommand::SetCaptureEnabled(
+                    enabled,
+                ))
+                .as_bytes(),
+            );
         }
     }
 
@@ -1875,105 +1887,238 @@ Ethernet adapter Ethernet:\r\n\
         assert!(!cmd.contains('\0'));
     }
 
-    #[test]
-    fn test_win_key_hook_machine_focus_capture_and_release() {
-        let mut m = WinKeyHookMachine::new();
-
-        assert_eq!(
-            m.on_key_event(b'A' as u32, true, false, true, true),
-            WinKeyAction::PassThrough
-        );
-        assert_eq!(
-            m.on_key_event(VK_LWIN, true, true, true, true),
-            WinKeyAction::PassThrough
-        );
-        assert_eq!(
-            m.on_key_event(VK_LWIN, true, false, false, true),
-            WinKeyAction::PassThrough
-        );
-        assert_eq!(
-            m.on_key_event(VK_LWIN, false, false, true, true),
-            WinKeyAction::PassThrough
-        );
-
-        assert_eq!(
-            m.on_key_event(VK_LWIN, true, false, true, true),
-            WinKeyAction::SwallowAndForward {
-                vk: VK_LWIN as i32,
-                down: true,
-            }
-        );
-        assert_eq!(
-            m.on_key_event(VK_LWIN, true, false, true, true),
-            WinKeyAction::SwallowOnly
-        );
-        assert_eq!(
-            m.on_key_event(VK_LWIN, false, false, true, true),
-            WinKeyAction::SwallowAndForward {
-                vk: VK_LWIN as i32,
-                down: false,
-            }
-        );
-
-        assert_eq!(
-            m.on_key_event(VK_RWIN, true, false, true, false),
-            WinKeyAction::SwallowOnly
-        );
-        assert_eq!(
-            m.on_key_event(VK_RWIN, false, false, true, false),
-            WinKeyAction::SwallowOnly
-        );
-
-        assert_eq!(
-            m.on_key_event(VK_LWIN, true, false, true, true),
-            WinKeyAction::SwallowAndForward {
-                vk: VK_LWIN as i32,
-                down: true,
-            }
-        );
-        assert_eq!(m.on_focus_lost(), vec![VK_LWIN as i32]);
-        assert!(m.on_focus_lost().is_empty());
-        assert_eq!(
-            m.on_key_event(VK_LWIN, false, false, false, true),
-            WinKeyAction::PassThrough
-        );
+    fn press_and_release_chord(m: &mut KeyCaptureMachine, vks: &[u32]) {
+        for &vk in vks {
+            assert_eq!(
+                m.on_key_event(vk, true, false, true, true),
+                KeyCaptureAction::SwallowAndForward {
+                    vk: vk as i32,
+                    down: true,
+                }
+            );
+        }
+        assert!(m.has_active_capture());
+        for &vk in vks.iter().rev() {
+            assert_eq!(
+                m.on_key_event(vk, false, false, true, true),
+                KeyCaptureAction::SwallowAndForward {
+                    vk: vk as i32,
+                    down: false,
+                }
+            );
+        }
+        assert!(!m.has_active_capture());
     }
 
     #[test]
-    fn test_win_key_hook_machine_win_d_and_combos() {
-        let mut m = WinKeyHookMachine::new();
-        let vk_d = b'D' as u32;
-        let vk_s = b'S' as u32;
+    fn test_key_capture_machine_win_and_system_shortcuts() {
+        let mut m = KeyCaptureMachine::new();
+        let vk_lshift = 0xA0u32;
+        let vk_lctrl = 0xA2u32;
+        let vk_lalt = 0xA4u32;
+        let vk_tab = 0x09u32;
+        let vk_esc = 0x1Bu32;
+        let vk_space = 0x20u32;
+        let vk_print_screen = 0x2Cu32;
+        let vk_f4 = 0x73u32;
+
+        press_and_release_chord(&mut m, &[VK_LWIN]);
+        press_and_release_chord(&mut m, &[VK_LWIN, b'D' as u32]);
+        press_and_release_chord(&mut m, &[VK_LWIN, vk_lshift, b'S' as u32]);
+        press_and_release_chord(&mut m, &[vk_lctrl, VK_LWIN, b'D' as u32]);
+
+        press_and_release_chord(&mut m, &[vk_lalt, vk_tab]);
+        press_and_release_chord(&mut m, &[vk_lalt, vk_lshift, vk_tab]);
+        press_and_release_chord(&mut m, &[vk_lalt, vk_f4]);
+        press_and_release_chord(&mut m, &[vk_lalt, vk_space]);
+        press_and_release_chord(&mut m, &[vk_lalt, vk_esc]);
+
+        press_and_release_chord(&mut m, &[vk_lctrl, vk_esc]);
+        press_and_release_chord(&mut m, &[vk_lctrl, vk_lshift, vk_esc]);
+        press_and_release_chord(&mut m, &[vk_lctrl, b'C' as u32]);
+        press_and_release_chord(&mut m, &[vk_lctrl, b'W' as u32]);
+        press_and_release_chord(&mut m, &[vk_lctrl, vk_lshift, b'I' as u32]);
+        press_and_release_chord(&mut m, &[vk_print_screen]);
+        press_and_release_chord(&mut m, &[vk_lalt, vk_print_screen]);
+    }
+
+    #[test]
+    fn test_key_capture_machine_unified_typing_repeat_and_mixed_sequences() {
+        let mut m = KeyCaptureMachine::new();
+        let vk_lshift = 0xA0u32;
+        let vk_lctrl = 0xA2u32;
+
+        press_and_release_chord(&mut m, &[b'A' as u32]);
+        press_and_release_chord(&mut m, &[vk_lshift, b'B' as u32]);
+        press_and_release_chord(&mut m, &[vk_lctrl, b'A' as u32]);
+
+        assert_eq!(
+            m.on_key_event(vk_lctrl, true, false, true, true),
+            KeyCaptureAction::SwallowAndForward {
+                vk: vk_lctrl as i32,
+                down: true,
+            }
+        );
+        assert_eq!(
+            m.on_key_event(vk_lctrl, true, false, true, true),
+            KeyCaptureAction::SwallowOnly
+        );
+        assert_eq!(
+            m.on_key_event(b'A' as u32, true, false, true, true),
+            KeyCaptureAction::SwallowAndForward {
+                vk: b'A' as i32,
+                down: true,
+            }
+        );
+        assert_eq!(
+            m.on_key_event(b'A' as u32, true, false, true, true),
+            KeyCaptureAction::SwallowAndForward {
+                vk: b'A' as i32,
+                down: true,
+            }
+        );
+        assert_eq!(
+            m.on_key_event(vk_lctrl, false, false, true, true),
+            KeyCaptureAction::SwallowAndForward {
+                vk: vk_lctrl as i32,
+                down: false,
+            }
+        );
+        assert!(m.has_active_capture());
+        assert_eq!(
+            m.on_key_event(b'A' as u32, false, false, true, true),
+            KeyCaptureAction::SwallowAndForward {
+                vk: b'A' as i32,
+                down: false,
+            }
+        );
+        assert!(!m.has_active_capture());
+    }
+
+    #[test]
+    fn test_key_capture_machine_f9_bare_vs_modified() {
+        let mut m = KeyCaptureMachine::new();
+        let vk_lctrl = 0xA2u32;
+        let vk_lalt = 0xA4u32;
         let vk_lshift = 0xA0u32;
 
+        assert_eq!(
+            m.on_key_event(VK_F9, true, false, true, true),
+            KeyCaptureAction::PassThrough
+        );
         assert!(!m.has_active_capture());
         assert_eq!(
-            m.on_key_event(VK_LWIN, true, false, true, true),
-            WinKeyAction::SwallowAndForward {
-                vk: VK_LWIN as i32,
+            m.on_key_event(VK_F9, false, false, true, true),
+            KeyCaptureAction::PassThrough
+        );
+
+        for mod_vk in [vk_lctrl, vk_lalt, vk_lshift, VK_LWIN] {
+            press_and_release_chord(&mut m, &[mod_vk, VK_F9]);
+        }
+
+        assert_eq!(
+            m.on_key_event(vk_lctrl, true, false, true, true),
+            KeyCaptureAction::SwallowAndForward {
+                vk: vk_lctrl as i32,
                 down: true,
             }
         );
-        assert!(m.has_active_capture());
         assert_eq!(
-            m.on_key_event(vk_d, true, false, true, true),
-            WinKeyAction::SwallowAndForward {
-                vk: vk_d as i32,
+            m.on_key_event(VK_F9, true, false, true, true),
+            KeyCaptureAction::SwallowAndForward {
+                vk: VK_F9 as i32,
                 down: true,
             }
         );
         assert_eq!(
-            m.on_key_event(vk_d, false, false, true, true),
-            WinKeyAction::SwallowAndForward {
-                vk: vk_d as i32,
+            m.on_key_event(vk_lctrl, false, false, true, true),
+            KeyCaptureAction::SwallowAndForward {
+                vk: vk_lctrl as i32,
                 down: false,
             }
         );
-        assert!(m.has_active_capture());
         assert_eq!(
-            m.on_key_event(VK_LWIN, false, false, true, true),
-            WinKeyAction::SwallowAndForward {
-                vk: VK_LWIN as i32,
+            m.on_key_event(VK_F9, false, false, true, true),
+            KeyCaptureAction::SwallowAndForward {
+                vk: VK_F9 as i32,
+                down: false,
+            }
+        );
+        assert!(!m.has_active_capture());
+    }
+
+    #[test]
+    fn test_key_capture_machine_boundaries_release_and_passthrough() {
+        let mut m = KeyCaptureMachine::new();
+        let vk_lshift = 0xA0u32;
+        let vk_lctrl = 0xA2u32;
+        let vk_lalt = 0xA4u32;
+        let vk_tab = 0x09u32;
+
+        assert_eq!(
+            m.on_key_event(VK_LWIN, true, true, true, true),
+            KeyCaptureAction::PassThrough
+        );
+        assert_eq!(
+            m.on_key_event(VK_PACKET_U32, true, false, true, true),
+            KeyCaptureAction::PassThrough
+        );
+        assert_eq!(
+            m.on_key_event(0, true, false, true, true),
+            KeyCaptureAction::PassThrough
+        );
+        assert_eq!(
+            m.on_key_event(256, true, false, true, true),
+            KeyCaptureAction::PassThrough
+        );
+
+        assert_eq!(
+            m.on_key_event(VK_LWIN, true, false, false, true),
+            KeyCaptureAction::PassThrough
+        );
+        assert_eq!(
+            m.on_key_event(vk_lctrl, true, false, true, false),
+            KeyCaptureAction::PassThrough
+        );
+        assert_eq!(
+            m.on_key_event(b'C' as u32, true, false, true, false),
+            KeyCaptureAction::PassThrough
+        );
+
+        assert_eq!(
+            m.on_key_event(vk_tab, false, false, true, true),
+            KeyCaptureAction::PassThrough
+        );
+        assert_eq!(
+            m.on_key_event(vk_lalt, false, false, true, true),
+            KeyCaptureAction::PassThrough
+        );
+
+        assert_eq!(
+            m.on_key_event(vk_lctrl, true, false, true, true),
+            KeyCaptureAction::SwallowAndForward {
+                vk: vk_lctrl as i32,
+                down: true,
+            }
+        );
+        assert_eq!(
+            m.on_key_event(b'C' as u32, true, false, true, true),
+            KeyCaptureAction::SwallowAndForward {
+                vk: b'C' as i32,
+                down: true,
+            }
+        );
+        assert_eq!(
+            m.on_key_event(b'C' as u32, false, false, false, false),
+            KeyCaptureAction::SwallowAndForward {
+                vk: b'C' as i32,
+                down: false,
+            }
+        );
+        assert_eq!(
+            m.on_key_event(vk_lctrl, false, false, true, false),
+            KeyCaptureAction::SwallowAndForward {
+                vk: vk_lctrl as i32,
                 down: false,
             }
         );
@@ -1981,88 +2126,55 @@ Ethernet adapter Ethernet:\r\n\
 
         assert_eq!(
             m.on_key_event(VK_LWIN, true, false, true, true),
-            WinKeyAction::SwallowAndForward {
-                vk: VK_LWIN as i32,
-                down: true,
-            }
-        );
-        assert_eq!(
-            m.on_key_event(vk_d, true, false, true, true),
-            WinKeyAction::SwallowAndForward {
-                vk: vk_d as i32,
-                down: true,
-            }
-        );
-        assert_eq!(
-            m.on_key_event(VK_LWIN, false, false, true, true),
-            WinKeyAction::SwallowAndForward {
-                vk: VK_LWIN as i32,
-                down: false,
-            }
-        );
-        assert!(m.has_active_capture());
-        assert_eq!(
-            m.on_key_event(vk_d, false, false, true, true),
-            WinKeyAction::SwallowAndForward {
-                vk: vk_d as i32,
-                down: false,
-            }
-        );
-        assert!(!m.has_active_capture());
-
-        assert_eq!(
-            m.on_key_event(VK_LWIN, true, false, true, true),
-            WinKeyAction::SwallowAndForward {
+            KeyCaptureAction::SwallowAndForward {
                 vk: VK_LWIN as i32,
                 down: true,
             }
         );
         assert_eq!(
             m.on_key_event(vk_lshift, true, false, true, true),
-            WinKeyAction::SwallowAndForward {
+            KeyCaptureAction::SwallowAndForward {
                 vk: vk_lshift as i32,
                 down: true,
             }
         );
         assert_eq!(
-            m.on_key_event(vk_lshift, true, false, true, true),
-            WinKeyAction::SwallowOnly
-        );
-        assert_eq!(
-            m.on_key_event(vk_s, true, false, true, true),
-            WinKeyAction::SwallowAndForward {
-                vk: vk_s as i32,
+            m.on_key_event(b'S' as u32, true, false, true, true),
+            KeyCaptureAction::SwallowAndForward {
+                vk: b'S' as i32,
                 down: true,
             }
         );
         assert_eq!(
-            m.on_focus_lost(),
-            vec![vk_s as i32, vk_lshift as i32, VK_LWIN as i32]
+            m.release_all(),
+            vec![b'S' as i32, vk_lshift as i32, VK_LWIN as i32]
         );
         assert!(!m.has_active_capture());
+        assert!(m.release_all().is_empty());
+    }
 
+    #[test]
+    fn test_hook_control_command_roundtrip() {
+        let cases = [
+            (HookControlCommand::Reinstall, "R\n"),
+            (HookControlCommand::FocusLost, "F\n"),
+            (HookControlCommand::ReleaseAll, "A\n"),
+            (HookControlCommand::SetCaptureEnabled(true), "C 1\n"),
+            (HookControlCommand::SetCaptureEnabled(false), "C 0\n"),
+        ];
+        for (cmd, expected) in cases {
+            let formatted = format_hook_control_command(cmd);
+            assert_eq!(formatted, expected);
+            assert_eq!(parse_hook_control_command(formatted), Some(cmd));
+            assert_eq!(parse_hook_control_command(formatted.trim()), Some(cmd));
+        }
         assert_eq!(
-            m.on_key_event(VK_LWIN, true, false, true, false),
-            WinKeyAction::SwallowOnly
+            parse_hook_control_command("C 1\r\n"),
+            Some(HookControlCommand::SetCaptureEnabled(true))
         );
-        assert_eq!(
-            m.on_key_event(vk_d, true, false, true, false),
-            WinKeyAction::SwallowOnly
-        );
-        assert_eq!(
-            m.on_key_event(vk_d, false, false, true, false),
-            WinKeyAction::SwallowOnly
-        );
-        assert_eq!(
-            m.on_key_event(VK_LWIN, false, false, true, false),
-            WinKeyAction::SwallowOnly
-        );
-        assert!(!m.has_active_capture());
-
-        assert_eq!(
-            m.on_key_event(b'C' as u32, false, false, true, true),
-            WinKeyAction::PassThrough
-        );
+        assert_eq!(parse_hook_control_command(""), None);
+        assert_eq!(parse_hook_control_command("C 2"), None);
+        assert_eq!(parse_hook_control_command("X"), None);
     }
 
     #[test]
