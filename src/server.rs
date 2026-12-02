@@ -191,6 +191,8 @@ struct PreferencesRequest {
     toolbar_collapsed: Option<bool>,
     #[serde(default)]
     minimize_to_tray: Option<bool>,
+    #[serde(default)]
+    show_remote_cursor: Option<bool>,
 }
 
 pub const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
@@ -1185,6 +1187,23 @@ pub(crate) fn handle_http_client_with_options(
                         "language": snap.saved_language,
                         "toolbar_collapsed": snap.saved_toolbar_collapsed,
                         "minimize_to_tray": snap.saved_minimize_to_tray,
+                        "show_remote_cursor": snap.saved_show_remote_cursor,
+                    }),
+                    keep_alive,
+                )
+            }
+            ("GET", "/preferences") => {
+                let snap = session.snapshot();
+                write_json_response(
+                    &mut stream,
+                    200,
+                    &json!({
+                        "ok": true,
+                        "theme": snap.saved_theme,
+                        "language": snap.saved_language,
+                        "toolbar_collapsed": snap.saved_toolbar_collapsed,
+                        "minimize_to_tray": snap.saved_minimize_to_tray,
+                        "show_remote_cursor": snap.saved_show_remote_cursor,
                     }),
                     keep_alive,
                 )
@@ -1230,6 +1249,7 @@ pub(crate) fn handle_http_client_with_options(
                     req.language.as_deref(),
                     req.toolbar_collapsed,
                     req.minimize_to_tray,
+                    req.show_remote_cursor,
                 ) {
                     Ok(()) => write_json_response(
                         &mut stream,

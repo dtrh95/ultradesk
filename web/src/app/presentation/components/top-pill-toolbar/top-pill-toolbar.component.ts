@@ -150,6 +150,20 @@ import { UltraDeskSessionFacade } from '../../../application/facade/ultradesk-se
             <span>Super</span>
           </button>
           <button
+            id="btnRemoteCursor"
+            class="pill-btn"
+            [class.active]="store.showRemoteCursor()"
+            [attr.aria-pressed]="store.showRemoteCursor()"
+            type="button"
+            [attr.title]="store.t('remote_cursor_title')"
+            (click)="facade.toggleRemoteCursor()"
+          >
+            <svg class="svg-icon" viewBox="0 0 24 24">
+              <path d="M5 3l14 9l-6 1.5l-3.5 6.5z" />
+            </svg>
+            <span>{{ store.t('remote_cursor_label') }}</span>
+          </button>
+          <button
             id="btnToggleTools"
             class="pill-btn"
             [class.active]="store.overlay() === 'tools'"

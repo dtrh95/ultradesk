@@ -676,6 +676,7 @@ mod win32 {
         fn GetSystemMetrics(n_index: i32) -> i32;
         fn GetDC(hwnd: *mut c_void) -> *mut c_void;
         fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+        fn GetCursorPos(lp_point: *mut WinPoint) -> i32;
         fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
         fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
         fn SetWindowsHookExW(
@@ -1151,6 +1152,11 @@ mod win32 {
                 let raw = std::slice::from_raw_parts(self.dib_bits as *const u8, total_bytes);
                 bgra_top_down_to_rgb555(raw, w, h, stride_bytes)
             }
+        }
+
+        fn cursor_position(&mut self) -> Option<(i32, i32)> {
+            let mut pt = WinPoint { x: 0, y: 0 };
+            unsafe { (GetCursorPos(&mut pt) != 0).then_some((pt.x, pt.y)) }
         }
     }
 

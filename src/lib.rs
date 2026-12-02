@@ -878,18 +878,23 @@ mod tests {
         let resp_pref = http_post(
             &addr,
             "/preferences",
-            "{\"theme\":\"gruvbox-light\",\"language\":\"vi\",\"toolbar_collapsed\":true}",
+            "{\"theme\":\"gruvbox-light\",\"language\":\"vi\",\"toolbar_collapsed\":true,\"show_remote_cursor\":false}",
         );
         assert!(resp_pref.contains("\"ok\":true"));
         let snap_pref = session.snapshot();
         assert_eq!(snap_pref.saved_theme, "gruvbox-light");
         assert_eq!(snap_pref.saved_language, "vi");
         assert!(snap_pref.saved_toolbar_collapsed);
+        assert!(!snap_pref.saved_show_remote_cursor);
+
+        let resp_get_pref = http_get(&addr, "/preferences");
+        assert!(resp_get_pref.contains("\"show_remote_cursor\":false"));
 
         let creds_from_disk = load_saved_credentials();
         assert_eq!(creds_from_disk.theme, "gruvbox-light");
         assert_eq!(creds_from_disk.language, "vi");
         assert!(creds_from_disk.toolbar_collapsed);
+        assert!(!creds_from_disk.show_remote_cursor);
 
         let resp_html = http_get(&addr, "/");
         assert!(resp_html.contains("<html lang=\"en\">"));
@@ -1238,6 +1243,8 @@ mod tests {
             ToolbarAction::HideToTray,
             ToolbarAction::SetMinimizeToTray(true),
             ToolbarAction::SetMinimizeToTray(false),
+            ToolbarAction::SetShowRemoteCursor(true),
+            ToolbarAction::SetShowRemoteCursor(false),
             ToolbarAction::QuitApplication,
             ToolbarAction::SetLocalUiActive(true),
             ToolbarAction::SetLocalUiActive(false),

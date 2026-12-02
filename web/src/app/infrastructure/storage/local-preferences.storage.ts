@@ -12,6 +12,7 @@ export interface HydratedPreferences {
   readonly themeMode: ThemeMode;
   readonly hourOverride: number | null;
   readonly pillCollapsed: boolean;
+  readonly showRemoteCursor: boolean;
   readonly savedRemotes: readonly SavedRemote[];
   readonly savedCreds: SavedCredentialsLocal | null;
 }
@@ -27,6 +28,7 @@ export class LocalPreferencesStorage {
     let themeMode: ThemeMode = 'auto-time';
     let hourOverride: number | null = null;
     let pillCollapsed = false;
+    let showRemoteCursor = true;
     let savedRemotes: SavedRemote[] = [];
     let savedCreds: SavedCredentialsLocal | null = null;
 
@@ -58,6 +60,13 @@ export class LocalPreferencesStorage {
         pillCollapsed = false;
       } else if (storedPill === '1') {
         pillCollapsed = true;
+      }
+
+      const storedRemoteCursor = localStorage.getItem('uv_show_remote_cursor');
+      if (storedRemoteCursor === '0') {
+        showRemoteCursor = false;
+      } else if (storedRemoteCursor === '1') {
+        showRemoteCursor = true;
       }
 
       const rawList: unknown = JSON.parse(localStorage.getItem('uv_saved_remotes_list') || '[]');
@@ -97,6 +106,7 @@ export class LocalPreferencesStorage {
       themeMode,
       hourOverride,
       pillCollapsed,
+      showRemoteCursor,
       savedRemotes,
       savedCreds,
     };
@@ -121,6 +131,22 @@ export class LocalPreferencesStorage {
   savePillCollapsed(collapsed: boolean): void {
     try {
       localStorage.setItem('uv_pill_collapsed', collapsed ? '1' : '0');
+    } catch {
+      void 0;
+    }
+  }
+
+  hasSavedShowRemoteCursor(): boolean {
+    try {
+      return localStorage.getItem('uv_show_remote_cursor') !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  saveShowRemoteCursor(enabled: boolean): void {
+    try {
+      localStorage.setItem('uv_show_remote_cursor', enabled ? '1' : '0');
     } catch {
       void 0;
     }

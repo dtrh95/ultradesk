@@ -16,5 +16,6 @@ export type HostDispatchedAction =
   | { readonly action: 'SendSpecialKey'; readonly payload: SpecialKeyAction }
   | { readonly action: 'ToggleToolbarCollapse' }
   | { readonly action: 'SetToolbarCollapsed'; readonly payload: boolean }
+  | { readonly action: 'SetShowRemoteCursor'; readonly payload: boolean }
   | { readonly action: 'ToggleFullscreen' }
   | { readonly action: 'CopyHostId' };

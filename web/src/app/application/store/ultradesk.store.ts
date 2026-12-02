@@ -32,6 +32,7 @@ export class UltraDeskStore {
   readonly activeTheme = signal<ThemePalette>('onedark');
   readonly pillCollapsed = signal<boolean>(false);
   readonly minimizeToTray = signal<boolean>(true);
+  readonly showRemoteCursor = signal<boolean>(true);
 
   readonly notice = signal<NoticeBanner | null>(null);
   readonly copyConfirmed = signal<boolean>(false);

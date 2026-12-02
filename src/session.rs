@@ -877,6 +877,8 @@ pub struct SavedCredentials {
     pub toolbar_collapsed: bool,
     #[serde(default = "default_minimize_to_tray_true")]
     pub minimize_to_tray: bool,
+    #[serde(default = "default_show_remote_cursor_true")]
+    pub show_remote_cursor: bool,
     #[serde(default)]
     pub dismissed_update_version: Option<String>,
 }
@@ -886,6 +888,10 @@ fn default_remember_true() -> bool {
 }
 
 fn default_minimize_to_tray_true() -> bool {
+    true
+}
+
+fn default_show_remote_cursor_true() -> bool {
     true
 }
 
@@ -912,6 +918,7 @@ impl Default for SavedCredentials {
             language: default_ui_language(),
             toolbar_collapsed: false,
             minimize_to_tray: true,
+            show_remote_cursor: true,
             dismissed_update_version: None,
         }
     }
@@ -1068,6 +1075,8 @@ pub struct SessionState {
     pub saved_toolbar_collapsed: bool,
     #[serde(default = "default_minimize_to_tray_true")]
     pub saved_minimize_to_tray: bool,
+    #[serde(default = "default_show_remote_cursor_true")]
+    pub saved_show_remote_cursor: bool,
     #[serde(default)]
     pub reconnecting: bool,
     #[serde(default)]
@@ -1086,6 +1095,8 @@ pub struct SessionState {
     pub cursor_x: i16,
     #[serde(default)]
     pub cursor_y: i16,
+    #[serde(default)]
+    pub cursor_has_position: bool,
     #[serde(default)]
     pub cursor_hot_x: u16,
     #[serde(default)]
@@ -1154,6 +1165,7 @@ impl Default for SessionState {
             saved_language: saved.language,
             saved_toolbar_collapsed: saved.toolbar_collapsed,
             saved_minimize_to_tray: saved.minimize_to_tray,
+            saved_show_remote_cursor: saved.show_remote_cursor,
             reconnecting: false,
             reconnect_attempt: 0,
             reconnect_max_attempts: 0,
@@ -1163,6 +1175,7 @@ impl Default for SessionState {
             selected_monitors: vec![0],
             cursor_x: 0,
             cursor_y: 0,
+            cursor_has_position: false,
             cursor_hot_x: 0,
             cursor_hot_y: 0,
             cursor_width: 0,
@@ -1376,6 +1389,12 @@ impl ControlSession {
         inner.latest_frame_is_h264 = false;
         inner.h264_canvas_synced_version = inner.screen.version;
         inner.state.video_codec = default_video_codec();
+    }
+
+    fn reset_cursor_session_state(inner: &mut ControlSessionInner) {
+        inner.cursor = CursorManager::default();
+        inner.cursor_png_cache = None;
+        inner.last_local_move_at = None;
     }
 
     fn ensure_h264_canvas_synced(inner: &mut ControlSessionInner) {
@@ -1897,6 +1916,7 @@ impl ControlSession {
             (cx as i32 - bounds.left).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         inner.state.cursor_y =
             (cy as i32 - bounds.top).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        inner.state.cursor_has_position = inner.cursor.has_position();
         inner.state.cursor_hash = inner.cursor.active_hash();
         if let Some(cur) = inner.cursor.current_cursor() {
             inner.state.cursor_hot_x = cur.hot_x;
@@ -1912,6 +1932,12 @@ impl ControlSession {
                 inner.cursor_png_cache = Some((active_h, b64.clone()));
             }
             inner.state.cursor_png_base64 = cached_b64;
+        } else {
+            inner.state.cursor_hot_x = 0;
+            inner.state.cursor_hot_y = 0;
+            inner.state.cursor_width = 0;
+            inner.state.cursor_height = 0;
+            inner.state.cursor_png_base64 = None;
         }
         let (host_chats, host_clip) = inner.host_session.drain_auxiliary_events();
         for msg in host_chats {
@@ -2012,6 +2038,7 @@ impl ControlSession {
                 Err(err) => {
                     guard.login_acknowledged = false;
                     Self::reset_h264_session_state(&mut guard);
+                    Self::reset_cursor_session_state(&mut guard);
                     guard.state.state = "disconnected".to_string();
                     guard.state.error = Some(err.clone());
                     guard.state.last_message = err;
@@ -2026,6 +2053,7 @@ impl ControlSession {
             guard.login_acknowledged = false;
             self.connected_flag.store(false, Ordering::Relaxed);
             Self::reset_h264_session_state(&mut guard);
+            Self::reset_cursor_session_state(&mut guard);
             guard.state.state = "disconnected".to_string();
             guard.state.error = Some(msg.clone());
             guard.state.last_message = msg;
@@ -2045,6 +2073,7 @@ impl ControlSession {
                     let msg = "Sai mật khẩu (Wrong Password)".to_string();
                     guard.login_acknowledged = false;
                     Self::reset_h264_session_state(&mut guard);
+                    Self::reset_cursor_session_state(&mut guard);
                     guard.state.state = "disconnected".to_string();
                     guard.state.error = Some(msg.clone());
                     guard.state.last_message = msg;
@@ -2057,6 +2086,7 @@ impl ControlSession {
                     let msg = "Đối tác đã từ chối hoặc ngắt kết nối".to_string();
                     guard.login_acknowledged = false;
                     Self::reset_h264_session_state(&mut guard);
+                    Self::reset_cursor_session_state(&mut guard);
                     guard.state.state = "disconnected".to_string();
                     guard.state.error = Some(msg.clone());
                     guard.state.last_message = msg;
@@ -2082,6 +2112,7 @@ impl ControlSession {
                                     guard.e2e = crate::e2e::E2eNegotiationState::Disabled;
                                     guard.login_acknowledged = false;
                                     Self::reset_h264_session_state(&mut guard);
+                                    Self::reset_cursor_session_state(&mut guard);
                                     guard.state.state = "disconnected".to_string();
                                     guard.state.error = Some(err.clone());
                                     guard.state.last_message = err;
@@ -2123,6 +2154,7 @@ impl ControlSession {
                         guard.login_acknowledged = true;
                         guard.outbound_queue.clear();
                         Self::reset_h264_session_state(&mut guard);
+                        Self::reset_cursor_session_state(&mut guard);
                         let should_seed_clip = guard.clipboard.auto_sync_system;
                         if let Ok(pkt48) =
                             encode_byte_array_fields(&[&[48u8][..], &[effective_bs as u8][..]])
@@ -2610,6 +2642,7 @@ impl ControlSession {
                 language: existing.language,
                 toolbar_collapsed: existing.toolbar_collapsed,
                 minimize_to_tray: existing.minimize_to_tray,
+                show_remote_cursor: existing.show_remote_cursor,
                 dismissed_update_version: existing.dismissed_update_version,
             }
         } else {
@@ -2626,6 +2659,7 @@ impl ControlSession {
                 language: existing.language,
                 toolbar_collapsed: existing.toolbar_collapsed,
                 minimize_to_tray: existing.minimize_to_tray,
+                show_remote_cursor: existing.show_remote_cursor,
                 dismissed_update_version: existing.dismissed_update_version,
             }
         };
@@ -2663,6 +2697,7 @@ impl ControlSession {
         language: Option<&str>,
         toolbar_collapsed: Option<bool>,
         minimize_to_tray: Option<bool>,
+        show_remote_cursor: Option<bool>,
     ) -> Result<(), String> {
         const VALID_THEMES: &[&str] = &[
             "auto-time",
@@ -2704,6 +2739,9 @@ impl ControlSession {
         if let Some(m) = minimize_to_tray {
             creds.minimize_to_tray = m;
         }
+        if let Some(s) = show_remote_cursor {
+            creds.show_remote_cursor = s;
+        }
         save_credentials_to(&creds_path, &creds)?;
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2711,6 +2749,7 @@ impl ControlSession {
         guard.state.saved_language = creds.language;
         guard.state.saved_toolbar_collapsed = creds.toolbar_collapsed;
         guard.state.saved_minimize_to_tray = creds.minimize_to_tray;
+        guard.state.saved_show_remote_cursor = creds.show_remote_cursor;
         Ok(())
     }
 
@@ -2765,6 +2804,7 @@ impl ControlSession {
             guard.login_acknowledged = false;
             self.connected_flag.store(false, Ordering::Relaxed);
             Self::reset_h264_session_state(&mut guard);
+            Self::reset_cursor_session_state(&mut guard);
             guard.e2e = crate::e2e::E2eNegotiationState::Disabled;
             guard.e2e_policy = e2e_channel_policy_for_target(partner_id);
             guard.files.reset_for_new_session();
@@ -2798,6 +2838,7 @@ impl ControlSession {
         self.connected_flag.store(false, Ordering::Relaxed);
         guard.outbound_queue.clear();
         Self::reset_h264_session_state(&mut guard);
+        Self::reset_cursor_session_state(&mut guard);
         guard.e2e = crate::e2e::E2eNegotiationState::Disabled;
         guard.files.reset_for_new_session();
         guard.audio.clear();
@@ -3227,6 +3268,7 @@ impl ControlSession {
                     guard.login_acknowledged = false;
                     guard.outbound_queue.clear();
                     Self::reset_h264_session_state(&mut guard);
+                    Self::reset_cursor_session_state(&mut guard);
                     guard.e2e = crate::e2e::E2eNegotiationState::Disabled;
                     guard.files.reset_for_new_session();
                     guard.audio.clear();
@@ -3262,6 +3304,7 @@ impl ControlSession {
                 guard.login_acknowledged = false;
                 guard.outbound_queue.clear();
                 Self::reset_h264_session_state(&mut guard);
+                Self::reset_cursor_session_state(&mut guard);
                 guard.e2e = crate::e2e::E2eNegotiationState::Disabled;
                 guard.state.state = "disconnected".to_string();
                 guard.state.reconnecting = false;
@@ -3933,5 +3976,62 @@ mod tests {
         assert_eq!(snap.reconnect_attempt, 0);
         session.disconnect();
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn test_show_remote_cursor_preference_and_cursor_session_reset() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ultradesk-cursor-pref-test-{}-{}",
+            std::process::id(),
+            random_digits(8)
+        ));
+        let temp_path = temp_dir.join("credentials.json");
+        let session = ControlSession::new();
+        {
+            let mut guard = session.inner.lock().unwrap();
+            guard.credentials_path = temp_path.clone();
+        }
+        assert!(session.snapshot().saved_show_remote_cursor);
+        assert!(!session.snapshot().cursor_has_position);
+
+        session
+            .update_ui_preferences(None, None, None, None, Some(false))
+            .unwrap();
+        assert!(!session.snapshot().saved_show_remote_cursor);
+        assert!(!load_saved_credentials_from(&temp_path).show_remote_cursor);
+
+        session
+            .update_saved_credentials("211840242", "pw1234", true)
+            .unwrap();
+        assert!(!load_saved_credentials_from(&temp_path).show_remote_cursor);
+
+        let init_pkt = encode_byte_array_fields(&[
+            &[0u8][..],
+            &800i32.to_le_bytes()[..],
+            &600i32.to_le_bytes()[..],
+            &[][..],
+        ])
+        .unwrap();
+        session.handle_session_payload(&init_pkt);
+        assert!(!session.snapshot().cursor_has_position);
+
+        let pos_pkt = crate::cursor::encode_cursor_position(123, 456);
+        session.handle_session_payload(&pos_pkt);
+        let snap = session.snapshot();
+        assert!(snap.cursor_has_position);
+        assert_eq!((snap.cursor_x, snap.cursor_y), (123, 456));
+
+        session.disconnect();
+        let after_disc = session.snapshot();
+        assert!(!after_disc.cursor_has_position);
+        assert_eq!((after_disc.cursor_x, after_disc.cursor_y), (0, 0));
+
+        session.handle_session_payload(&init_pkt);
+        session.handle_session_payload(&pos_pkt);
+        assert!(session.snapshot().cursor_has_position);
+
+        session.handle_session_payload(&init_pkt);
+        assert!(!session.snapshot().cursor_has_position);
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

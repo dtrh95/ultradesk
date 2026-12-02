@@ -8,6 +8,11 @@ pub fn shape_request(hash: i32) -> Vec<u8> {
     format!("4|||{hash}").into_bytes()
 }
 
+pub fn encode_cursor_position(x: i16, y: i16) -> Vec<u8> {
+    crate::protocol::encode_byte_array_fields(&[&[28u8], &x.to_le_bytes(), &y.to_le_bytes()])
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RgbaCursor {
     pub width: u32,
@@ -349,7 +354,7 @@ pub struct CursorManager {
     current_memory_bytes: usize,
     requested_hashes: VecDeque<i32>,
     active_hash: Option<i32>,
-    position: (i16, i16),
+    position: Option<(i16, i16)>,
 }
 
 impl Default for CursorManager {
@@ -368,7 +373,7 @@ impl CursorManager {
             current_memory_bytes: 0,
             requested_hashes: VecDeque::new(),
             active_hash: None,
-            position: (0, 0),
+            position: None,
         }
     }
 
@@ -423,7 +428,7 @@ impl CursorManager {
                 None
             }
             CursorCommand::Position { x, y } => {
-                self.position = (x, y);
+                self.position = Some((x, y));
                 None
             }
         }
@@ -439,7 +444,11 @@ impl CursorManager {
     }
 
     pub fn position(&self) -> (i16, i16) {
-        self.position
+        self.position.unwrap_or((0, 0))
+    }
+
+    pub fn has_position(&self) -> bool {
+        self.position.is_some()
     }
 
     pub fn active_hash(&self) -> Option<i32> {
@@ -626,5 +635,23 @@ mod tests {
         });
         assert_eq!(mgr.cache_len(), 0);
         assert_eq!(mgr.memory_usage(), 0);
+    }
+
+    #[test]
+    fn test_encode_cursor_position_roundtrip_and_has_position() {
+        for (x, y) in [(0, 0), (150, 250), (-320, -48), (i16::MAX, i16::MIN)] {
+            let wire = encode_cursor_position(x, y);
+            let parts = crate::protocol::decode_byte_array_fields(&wire).unwrap();
+            let cmd = decode_cursor_parts(&parts).unwrap();
+            assert_eq!(cmd, CursorCommand::Position { x, y });
+        }
+
+        let mut mgr = CursorManager::default();
+        assert!(!mgr.has_position());
+        assert_eq!(mgr.position(), (0, 0));
+
+        mgr.handle_command(CursorCommand::Position { x: -45, y: 120 });
+        assert!(mgr.has_position());
+        assert_eq!(mgr.position(), (-45, 120));
     }
 }

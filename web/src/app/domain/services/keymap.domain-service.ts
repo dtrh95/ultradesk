@@ -125,6 +125,43 @@ export function computeCanvasContentRect(
   return { left, top, width: drawW, height: drawH, scale, sw, sh };
 }
 
+export interface RemoteCursorOverlayProjection {
+  readonly visible: boolean;
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
+  readonly hotX: number;
+  readonly hotY: number;
+}
+
+const HIDDEN_REMOTE_CURSOR_PROJECTION: RemoteCursorOverlayProjection = {
+  visible: false,
+  left: 0,
+  top: 0,
+  width: 0,
+  height: 0,
+  hotX: 0,
+  hotY: 0,
+};
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function resolveCursorDimensionAndHotspot(
+  rawSize: number,
+  rawHot: number,
+): { readonly size: number; readonly hot: number } {
+  if (!Number.isFinite(rawSize) || rawSize <= 0) {
+    return { size: 22, hot: 2 };
+  }
+  const size = clampNumber(rawSize, 12, 64);
+  const safeHot = Number.isFinite(rawHot) ? rawHot : 0;
+  const scaledHot = rawSize !== size ? (safeHot * size) / rawSize : safeHot;
+  return { size, hot: clampNumber(scaledHot, 0, size) };
+}
+
 export function projectClientPointToCanvas(
   clientX: number,
   clientY: number,
@@ -139,4 +176,47 @@ export function projectClientPointToCanvas(
     Math.min(projection.sh - 1, Math.round((clientY - projection.top) / projection.scale)),
   );
   return { x, y };
+}
+
+export function projectRemoteCursorToStage(
+  cursorX: number,
+  cursorY: number,
+  hotX: number,
+  hotY: number,
+  cursorWidth: number,
+  cursorHeight: number,
+  projection: CanvasProjection,
+  stageLeft: number,
+  stageTop: number,
+): RemoteCursorOverlayProjection {
+  if (
+    !Number.isFinite(cursorX) ||
+    !Number.isFinite(cursorY) ||
+    !Number.isFinite(projection.scale) ||
+    projection.scale <= 0 ||
+    projection.sw <= 0 ||
+    projection.sh <= 0 ||
+    !Number.isFinite(stageLeft) ||
+    !Number.isFinite(stageTop)
+  ) {
+    return HIDDEN_REMOTE_CURSOR_PROJECTION;
+  }
+  if (cursorX < 0 || cursorY < 0 || cursorX >= projection.sw || cursorY >= projection.sh) {
+    return HIDDEN_REMOTE_CURSOR_PROJECTION;
+  }
+
+  const spotX = projection.left - stageLeft + cursorX * projection.scale;
+  const spotY = projection.top - stageTop + cursorY * projection.scale;
+  const dimX = resolveCursorDimensionAndHotspot(cursorWidth, hotX);
+  const dimY = resolveCursorDimensionAndHotspot(cursorHeight, hotY);
+
+  return {
+    visible: true,
+    left: spotX - dimX.hot,
+    top: spotY - dimY.hot,
+    width: dimX.size,
+    height: dimY.size,
+    hotX: dimX.hot,
+    hotY: dimY.hot,
+  };
 }

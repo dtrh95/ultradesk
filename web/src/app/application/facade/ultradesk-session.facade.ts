@@ -85,6 +85,7 @@ export class UltraDeskSessionFacade {
     this.store.themeMode.set(hydrated.themeMode);
     this.setTheme(hydrated.themeMode, false, hydrated.hourOverride);
     this.store.pillCollapsed.set(hydrated.pillCollapsed);
+    this.store.showRemoteCursor.set(hydrated.showRemoteCursor);
     if (hydrated.savedRemotes.length > 0) {
       this.store.savedRemotes.set(hydrated.savedRemotes);
     }
@@ -124,7 +125,7 @@ export class UltraDeskSessionFacade {
 
     setInterval(() => {
       void this.refreshStatus();
-    }, 120);
+    }, 80);
     void this.refresh();
     void this.videoDecoder.detectH264Support().then((supported) => {
       this.h264WebCodecsSupported = supported;
@@ -227,6 +228,22 @@ export class UltraDeskSessionFacade {
         .catch(() => undefined);
     }
     this.ipc.notifyHostIfNotDispatching('SetMinimizeToTray', next);
+  }
+
+  setShowRemoteCursor(enabled: boolean, persist = true): void {
+    const next = Boolean(enabled);
+    this.store.showRemoteCursor.set(next);
+    this.storage.saveShowRemoteCursor(next);
+    if (persist && this.prefsHydrated) {
+      void this.http
+        .postJson('/preferences', { show_remote_cursor: next }, this.store.t('err_failed'))
+        .catch(() => undefined);
+      this.ipc.notifyHostIfNotDispatching('SetShowRemoteCursor', next);
+    }
+  }
+
+  toggleRemoteCursor(): void {
+    this.setShowRemoteCursor(!this.store.showRemoteCursor(), true);
   }
 
   setTheme(mode: string, persist = true, hourOverride: number | null = null): void {
@@ -916,6 +933,9 @@ export class UltraDeskSessionFacade {
       if (!this.serverPrefsApplied) {
         this.serverPrefsApplied = true;
         this.store.minimizeToTray.set(s.saved_minimize_to_tray);
+        if (!this.storage.hasSavedShowRemoteCursor()) {
+          this.setShowRemoteCursor(s.saved_show_remote_cursor, false);
+        }
         const urlParams = new URLSearchParams(window.location.search);
         if (
           !urlParams.get('theme') &&
@@ -1347,6 +1367,9 @@ export class UltraDeskSessionFacade {
         break;
       case 'SetToolbarCollapsed':
         this.setPillCollapsed(Boolean(payload), true);
+        break;
+      case 'SetShowRemoteCursor':
+        this.setShowRemoteCursor(Boolean(payload), true);
         break;
       case 'ToggleFullscreen':
         this.toggleFullscreen();

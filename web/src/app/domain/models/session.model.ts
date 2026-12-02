@@ -89,6 +89,7 @@ export interface SessionSnapshot {
   readonly saved_language: string;
   readonly saved_toolbar_collapsed: boolean;
   readonly saved_minimize_to_tray: boolean;
+  readonly saved_show_remote_cursor: boolean;
   readonly reconnecting: boolean;
   readonly reconnect_attempt: number;
   readonly reconnect_max_attempts: number;
@@ -102,6 +103,11 @@ export interface SessionSnapshot {
   readonly cursor_hash: number | string | null;
   readonly cursor_hot_x: number;
   readonly cursor_hot_y: number;
+  readonly cursor_x: number;
+  readonly cursor_y: number;
+  readonly cursor_width: number;
+  readonly cursor_height: number;
+  readonly cursor_has_position: boolean;
   readonly audio_enabled: boolean;
   readonly audio_chunks_received: number;
   readonly clipboard_local: string;

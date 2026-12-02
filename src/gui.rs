@@ -287,6 +287,7 @@ pub enum ToolbarAction {
     ShowWindow,
     HideToTray,
     SetMinimizeToTray(bool),
+    SetShowRemoteCursor(bool),
     QuitApplication,
     SetLocalUiActive(bool),
     #[serde(rename = "input", alias = "Input")]
@@ -1250,7 +1251,10 @@ fn dispatch_toolbar_action(
             window.set_visible(false);
         }
         ToolbarAction::SetMinimizeToTray(enabled) => {
-            let _ = session.update_ui_preferences(None, None, None, Some(enabled));
+            let _ = session.update_ui_preferences(None, None, None, Some(enabled), None);
+        }
+        ToolbarAction::SetShowRemoteCursor(enabled) => {
+            let _ = session.update_ui_preferences(None, None, None, None, Some(enabled));
         }
         ToolbarAction::QuitApplication => {
             *control_flow = tao::event_loop::ControlFlow::Exit;
@@ -1274,13 +1278,15 @@ fn dispatch_toolbar_action(
                     let _ = session.host_stop();
                 }
                 ToolbarAction::SetTheme(ref theme) => {
-                    let _ = session.update_ui_preferences(Some(theme.as_str()), None, None, None);
+                    let _ =
+                        session.update_ui_preferences(Some(theme.as_str()), None, None, None, None);
                 }
                 ToolbarAction::SetLanguage(ref lang) => {
-                    let _ = session.update_ui_preferences(None, Some(lang.as_str()), None, None);
+                    let _ =
+                        session.update_ui_preferences(None, Some(lang.as_str()), None, None, None);
                 }
                 ToolbarAction::SetToolbarCollapsed(collapsed) => {
-                    let _ = session.update_ui_preferences(None, None, Some(*collapsed), None);
+                    let _ = session.update_ui_preferences(None, None, Some(*collapsed), None, None);
                 }
                 _ => {}
             }

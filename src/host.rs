@@ -1943,6 +1943,9 @@ impl HostCore {
 pub trait Capturer: Send {
     fn enumerate_displays(&mut self) -> Result<Vec<MonitorRect>, String>;
     fn capture_screen(&mut self, rect: MonitorRect) -> Result<Vec<u8>, String>;
+    fn cursor_position(&mut self) -> Option<(i32, i32)> {
+        None
+    }
 }
 
 pub trait Injector: Send {
@@ -2622,6 +2625,14 @@ impl Capturer for X11Capturer {
         let pixels = self.capture_get_image(rect)?;
         Ok(rgb555_bottom_up_to_top_down(&pixels, width))
     }
+
+    fn cursor_position(&mut self) -> Option<(i32, i32)> {
+        let reply = xproto::query_pointer(&self.conn, self.root)
+            .ok()?
+            .reply()
+            .ok()?;
+        Some((reply.root_x as i32, reply.root_y as i32))
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2906,6 +2917,40 @@ pub fn parse_ppm_to_rgb555_top_down(ppm: &[u8]) -> Result<(u32, u32, Vec<u8>), S
     Ok((width, height, out))
 }
 
+pub fn parse_hyprland_cursorpos(raw: &str) -> Option<(i32, i32)> {
+    let (x_str, y_str) = raw.trim().split_once(',')?;
+    let x = x_str.trim().parse::<i32>().ok()?;
+    let y = y_str.trim().parse::<i32>().ok()?;
+    Some((x, y))
+}
+
+fn hyprland_cursor_position() -> Option<(i32, i32)> {
+    #[cfg(unix)]
+    {
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?;
+        let signature =
+            std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").filter(|v| !v.is_empty())?;
+        let sock_path = std::path::PathBuf::from(runtime_dir)
+            .join("hypr")
+            .join(signature)
+            .join(".socket.sock");
+        let mut stream = std::os::unix::net::UnixStream::connect(sock_path).ok()?;
+        let timeout = Some(Duration::from_millis(15));
+        stream.set_read_timeout(timeout).ok()?;
+        stream.set_write_timeout(timeout).ok()?;
+        stream.write_all(b"cursorpos").ok()?;
+        let mut buf = [0u8; 128];
+        let n = stream.read(&mut buf).ok()?;
+        std::str::from_utf8(&buf[..n])
+            .ok()
+            .and_then(parse_hyprland_cursorpos)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 pub struct WaylandGrimCapturer {
     shared_size: Arc<Mutex<(u32, u32)>>,
 }
@@ -3033,6 +3078,10 @@ impl Capturer for WaylandGrimCapturer {
         *self.shared_size.lock().unwrap() = (w, h);
         Ok(crop_or_resize_rgb555(&pixels, w as usize, h as usize, rect))
     }
+
+    fn cursor_position(&mut self) -> Option<(i32, i32)> {
+        hyprland_cursor_position()
+    }
 }
 
 pub fn crop_or_resize_rgb555(
@@ -3148,6 +3197,8 @@ extern "C" {
         mouse_cursor_position: MacCgPoint,
         mouse_button: u32,
     ) -> *mut libc::c_void;
+    fn CGEventCreate(source: *const libc::c_void) -> *mut libc::c_void;
+    fn CGEventGetLocation(event: *const libc::c_void) -> MacCgPoint;
     fn CGEventCreateScrollWheelEvent2(
         source: *const libc::c_void,
         units: u32,
@@ -3573,6 +3624,23 @@ impl Capturer for MacOsCapturer {
         {
             let _ = rect;
             Err("MacOsCapturer is not supported on this platform".to_string())
+        }
+    }
+
+    fn cursor_position(&mut self) -> Option<(i32, i32)> {
+        #[cfg(target_os = "macos")]
+        {
+            let ev = unsafe { CGEventCreate(std::ptr::null()) };
+            if ev.is_null() {
+                return None;
+            }
+            let pt = unsafe { CGEventGetLocation(ev) };
+            unsafe { CFRelease(ev) };
+            Some((pt.x.round() as i32, pt.y.round() as i32))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
         }
     }
 }
@@ -4329,6 +4397,7 @@ struct HostSessionInner {
     pending_clipboard: Option<String>,
     force_keyframe: bool,
     last_frame: Vec<u8>,
+    last_cursor_pos: Option<(i16, i16)>,
     peer_throttles: std::collections::HashMap<String, LoginThrottle>,
 }
 
@@ -4515,6 +4584,7 @@ impl HostSession {
             pending_clipboard: None,
             force_keyframe: true,
             last_frame: Vec::new(),
+            last_cursor_pos: None,
             peer_throttles: std::collections::HashMap::new(),
         };
         Self::refresh_display_layout(&mut inner);
@@ -4584,6 +4654,7 @@ impl HostSession {
             Self::compute_shared_layout(&s.full_monitors, &s.monitor_selection, &s.core.layout);
         if matches!(s.core.phase, HostPhase::Starting | HostPhase::Streaming) {
             s.force_keyframe = true;
+            s.last_cursor_pos = None;
             let actions = s.core.update_layout(new_layout);
             Self::record_actions(s, &actions);
         } else {
@@ -4601,6 +4672,10 @@ impl HostSession {
                 }
                 HostAction::SessionStarted(_) => {
                     s.force_keyframe = true;
+                    s.last_cursor_pos = None;
+                }
+                HostAction::SessionEnded(_) => {
+                    s.last_cursor_pos = None;
                 }
                 HostAction::InjectInput(pkt) => {
                     let translated = offset_host_input_packet(pkt, ox, oy);
@@ -4749,6 +4824,7 @@ impl HostSession {
             s.lan_viewer_active = false;
             s.outbound_peer_packets.clear();
             s.last_frame.clear();
+            s.last_cursor_pos = None;
             Self::refresh_display_layout(&mut s);
             (s.generation, listener)
         };
@@ -5663,26 +5739,43 @@ impl HostSession {
         let raw = s.backend.capturer.capture_screen(rect)?;
         let w = s.core.layout.width;
         let h = s.core.layout.height;
+        let force_kf = s.force_keyframe;
 
-        if s.force_keyframe || s.last_frame.is_empty() || s.last_frame.len() != raw.len() {
-            let actions = s.core.send_frame_rects(&[(0, 0, w, h)], &raw)?;
+        let mut actions = if force_kf || s.last_frame.is_empty() || s.last_frame.len() != raw.len()
+        {
+            let acts = s.core.send_frame_rects(&[(0, 0, w, h)], &raw)?;
             s.last_frame = raw;
             s.force_keyframe = false;
-            Self::record_actions(&mut s, &actions);
-            return Ok(actions);
+            acts
+        } else {
+            let rects = compute_dirty_tiles(&s.last_frame, &raw, w, h, 64);
+            if rects.is_empty() {
+                s.core.send_static_refresh_if_needed(&raw, Instant::now())?
+            } else {
+                let acts = s.core.send_frame_rects(&rects, &raw)?;
+                s.last_frame = raw;
+                acts
+            }
+        };
+
+        if let Some((cx, cy)) = s.backend.capturer.cursor_position() {
+            let rx = cx
+                .saturating_sub(s.core.layout.virtual_left)
+                .clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let ry = cy
+                .saturating_sub(s.core.layout.virtual_top)
+                .clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            if force_kf || s.last_cursor_pos != Some((rx, ry)) {
+                s.last_cursor_pos = Some((rx, ry));
+                let payload = crate::cursor::encode_cursor_position(rx, ry);
+                let sealed = s.core.seal_peer_packet(&payload);
+                actions.push(HostAction::SendPeer(sealed));
+            }
         }
 
-        let rects = compute_dirty_tiles(&s.last_frame, &raw, w, h, 64);
-        if rects.is_empty() {
-            let actions = s.core.send_static_refresh_if_needed(&raw, Instant::now())?;
-            if !actions.is_empty() {
-                Self::record_actions(&mut s, &actions);
-            }
-            return Ok(actions);
+        if !actions.is_empty() {
+            Self::record_actions(&mut s, &actions);
         }
-        let actions = s.core.send_frame_rects(&rects, &raw)?;
-        s.last_frame = raw;
-        Self::record_actions(&mut s, &actions);
         Ok(actions)
     }
 
@@ -5730,14 +5823,22 @@ mod tests {
     use crate::protocol::decode_byte_array_fields_checked;
     use crate::screen::{RGB555Screen, ZstdDictionaryDecoder};
 
-    fn sample_login_payload(password: &str, colors: &str, control: i16) -> Vec<u8> {
-        let nonce = "12345678";
+    fn sample_login_payload_with_nonce(
+        password: &str,
+        colors: &str,
+        control: i16,
+        nonce: &str,
+    ) -> Vec<u8> {
         let proof = md5_hex_lower(format!("{}{}", nonce, password).as_bytes());
         format!(
             "login:{nonce}:{proof}:1920:1080:7:15:15:30:16:111222333:Windows Viewer:{control}:{}:x:conn:{colors}:45:0:0::6.6.133:0",
             "0".repeat(32)
         )
         .into_bytes()
+    }
+
+    fn sample_login_payload(password: &str, colors: &str, control: i16) -> Vec<u8> {
+        sample_login_payload_with_nonce(password, colors, control, "12345678")
     }
 
     #[test]
@@ -7926,5 +8027,118 @@ mod tests {
         core.handle_packet(&sealed_19, now);
         assert!(!core.viewer_supports_h264);
         assert!(!core.h264_mode_active);
+    }
+
+    #[test]
+    fn test_parse_hyprland_cursorpos() {
+        assert_eq!(parse_hyprland_cursorpos("1234, 567\n"), Some((1234, 567)));
+        assert_eq!(parse_hyprland_cursorpos("  -320 , -45 "), Some((-320, -45)));
+        assert_eq!(parse_hyprland_cursorpos("0,0"), Some((0, 0)));
+        assert_eq!(parse_hyprland_cursorpos(""), None);
+        assert_eq!(parse_hyprland_cursorpos("1234"), None);
+        assert_eq!(parse_hyprland_cursorpos("abc, 567"), None);
+        assert_eq!(parse_hyprland_cursorpos("10, 20, 30"), None);
+    }
+
+    struct CursorMockCapturer {
+        frame: Vec<u8>,
+        bounds: MonitorRect,
+        cursor: Arc<Mutex<Option<(i32, i32)>>>,
+    }
+
+    impl Capturer for CursorMockCapturer {
+        fn enumerate_displays(&mut self) -> Result<Vec<MonitorRect>, String> {
+            Ok(vec![self.bounds])
+        }
+
+        fn capture_screen(&mut self, _rect: MonitorRect) -> Result<Vec<u8>, String> {
+            Ok(self.frame.clone())
+        }
+
+        fn cursor_position(&mut self) -> Option<(i32, i32)> {
+            *self.cursor.lock().unwrap()
+        }
+    }
+
+    #[test]
+    fn test_step_capture_emits_and_deduplicates_cursor_position_on_static_screen() {
+        let bounds = MonitorRect {
+            left: 100,
+            top: 50,
+            right: 420,
+            bottom: 290,
+        };
+        let layout = DisplayLayout {
+            width: 320,
+            height: 240,
+            virtual_left: 100,
+            virtual_top: 50,
+            monitors: vec![bounds],
+        };
+        let cursor = Arc::new(Mutex::new(Some((250, 150))));
+        let mut backend = DesktopBackend::headless(320, 240);
+        backend.capturer = Box::new(CursorMockCapturer {
+            frame: vec![0u8; 320 * 240 * 2],
+            bounds,
+            cursor: cursor.clone(),
+        });
+        let session = HostSession::new("temp_pass", None, layout, backend);
+        session.set_auto_approve(true);
+        session
+            .handle_peer_payload(&sample_login_payload("temp_pass", "2", 1))
+            .unwrap();
+        session.handle_peer_payload(b"17").unwrap();
+
+        let kf_actions = session.step_capture().unwrap();
+        assert_eq!(kf_actions.len(), 2);
+        let kf_cursor_bytes = match &kf_actions[1] {
+            HostAction::SendPeer(p) => p,
+            _ => panic!("expected cursor SendPeer"),
+        };
+        let kf_fields = decode_byte_array_fields_checked(kf_cursor_bytes, None).unwrap();
+        assert_eq!(
+            crate::cursor::decode_cursor_parts(&kf_fields).unwrap(),
+            crate::cursor::CursorCommand::Position { x: 150, y: 100 }
+        );
+
+        session.handle_peer_payload(b"18").unwrap();
+        assert!(session.step_capture().unwrap().is_empty());
+
+        *cursor.lock().unwrap() = Some((500, 350));
+        let move_actions = session.step_capture().unwrap();
+        assert_eq!(move_actions.len(), 1);
+        let move_bytes = match &move_actions[0] {
+            HostAction::SendPeer(p) => p,
+            _ => panic!("expected cursor SendPeer"),
+        };
+        let move_fields = decode_byte_array_fields_checked(move_bytes, None).unwrap();
+        assert_eq!(
+            crate::cursor::decode_cursor_parts(&move_fields).unwrap(),
+            crate::cursor::CursorCommand::Position { x: 400, y: 300 }
+        );
+
+        assert!(session.step_capture().unwrap().is_empty());
+
+        session.handle_peer_payload(b"19").unwrap();
+        session
+            .handle_peer_payload(&sample_login_payload_with_nonce(
+                "temp_pass",
+                "2",
+                1,
+                "87654321",
+            ))
+            .unwrap();
+        session.handle_peer_payload(b"17").unwrap();
+        let reconnect_actions = session.step_capture().unwrap();
+        assert_eq!(reconnect_actions.len(), 2);
+        let reconnect_bytes = match &reconnect_actions[1] {
+            HostAction::SendPeer(p) => p,
+            _ => panic!("expected cursor SendPeer after reconnect"),
+        };
+        let reconnect_fields = decode_byte_array_fields_checked(reconnect_bytes, None).unwrap();
+        assert_eq!(
+            crate::cursor::decode_cursor_parts(&reconnect_fields).unwrap(),
+            crate::cursor::CursorCommand::Position { x: 400, y: 300 }
+        );
     }
 }
