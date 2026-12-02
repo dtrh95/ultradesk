@@ -204,7 +204,7 @@ function parseUpdateStatus(value: unknown): UpdateStatusSnapshot | null {
 
   return {
     state: parseUpdateState(value['state']),
-    current_version: asString(value['current_version'], '1.2.2'),
+    current_version: asString(value['current_version'], '1.3.0'),
     latest_version: latest,
     release_notes: notes,
     release_url: releaseUrl,

@@ -1,6 +1,6 @@
-## UltraDesk (Rust Edition) v1.2.2
+## UltraDesk (Rust Edition) v1.3.0
 
-Release **v1.2.2** of **UltraDesk (Rust Edition)** (`ultradesk-rust`) — Build real Arch Linux .pkg.tar.zst packages and fix Arch auto-updater.
+Release **v1.3.0** of **UltraDesk (Rust Edition)** (`ultradesk-rust`) — Add toggleable remote mouse cursor overlay and cross-platform host cursor tracking.
 
 ---
 
