@@ -2,7 +2,7 @@
 param(
     [string]$Target = 'x86_64-pc-windows-msvc',
     [string]$Arch = 'x86_64',
-    [string]$Version = 'v1.3.0'
+    [string]$Version = 'v1.3.1'
 )
 
 $ErrorActionPreference = 'Stop'

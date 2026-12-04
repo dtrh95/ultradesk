@@ -1,6 +1,6 @@
-## UltraDesk (Rust Edition) v1.3.0
+## UltraDesk (Rust Edition) v1.3.1
 
-Release **v1.3.0** of **UltraDesk (Rust Edition)** (`ultradesk-rust`) — Add toggleable remote mouse cursor overlay and cross-platform host cursor tracking.
+Release **v1.3.1** of **UltraDesk (Rust Edition)** (`ultradesk-rust`) — Capture and render exact remote cursor shape and position on Windows, X11, and Wayland.
 
 ---
 

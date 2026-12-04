@@ -1,5 +1,5 @@
 Name:           ultradesk-rust
-Version:        1.3.0
+Version:        1.3.1
 Release:        1%{?dist}
 Summary:        Remote desktop controller and host for Linux (Rust Edition)
 License:        MIT
@@ -66,7 +66,8 @@ elif [ $1 -eq 2 ]; then
 fi
 
 %changelog
-* Wed Dec 02 2026 Hieu Doan <dtrunghieu96@gmail.com> - 1.3.0-1
+* Sat Dec 05 2026 Hieu Doan <dtrunghieu96@gmail.com> - 1.3.1-1
+- Capture and render exact remote cursor shape and position on Windows, X11, and Wayland
 - Add toggleable remote mouse cursor overlay and cross-platform host cursor tracking
 - Build real Arch Linux .pkg.tar.zst packages and fix Arch auto-updater
 - Prioritize all keyboard shortcuts on Windows and Linux while UltraDesk is focused
