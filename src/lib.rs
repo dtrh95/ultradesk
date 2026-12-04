@@ -870,10 +870,8 @@ mod tests {
         let resp_evt = http_post(&addr, "/event", "{\"type\":\"move\",\"x\":150,\"y\":250}");
         assert!(resp_evt.contains("\"ok\":true"));
         let snap_after_move = session.snapshot();
-        assert_eq!(
-            (snap_after_move.cursor_x, snap_after_move.cursor_y),
-            (150, 250)
-        );
+        assert!(!snap_after_move.cursor_has_position);
+        assert_eq!((snap_after_move.cursor_x, snap_after_move.cursor_y), (0, 0));
 
         let resp_pref = http_post(
             &addr,

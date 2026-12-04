@@ -1214,7 +1214,6 @@ pub struct ControlSessionInner {
     pub host_profile: HostProfile,
     pub login_acknowledged: bool,
     pub outbound_queue: Vec<(Vec<u8>, bool, Option<InputEvent>)>,
-    pub last_local_move_at: Option<Instant>,
     pub e2e: crate::e2e::E2eNegotiationState,
     pub e2e_policy: crate::e2e::E2eChannelPolicy,
     pub update_engine: Arc<crate::updater::UpdateEngine>,
@@ -1354,7 +1353,6 @@ impl ControlSession {
             host_profile,
             login_acknowledged: false,
             outbound_queue: Vec::new(),
-            last_local_move_at: None,
             e2e: crate::e2e::E2eNegotiationState::Disabled,
             e2e_policy: crate::e2e::E2eChannelPolicy::OpportunisticInternet,
             update_engine,
@@ -1394,7 +1392,6 @@ impl ControlSession {
     fn reset_cursor_session_state(inner: &mut ControlSessionInner) {
         inner.cursor = CursorManager::default();
         inner.cursor_png_cache = None;
-        inner.last_local_move_at = None;
     }
 
     fn ensure_h264_canvas_synced(inner: &mut ControlSessionInner) {
@@ -2161,12 +2158,17 @@ impl ControlSession {
                         {
                             let _ = Self::dispatch_payload(&mut guard, &pkt48, false, None);
                         }
-                        if guard.e2e.is_enabled()
-                            && (guard.h264_webcodecs_enabled
-                                || crate::video::H264Decoder::is_available())
-                        {
-                            let cap_pkt = crate::video::encode_video_cap_packet(true, false);
-                            let _ = Self::dispatch_payload(&mut guard, &cap_pkt, false, None);
+                        if guard.e2e.is_enabled() {
+                            if guard.h264_webcodecs_enabled
+                                || crate::video::H264Decoder::is_available()
+                            {
+                                let cap_pkt = crate::video::encode_video_cap_packet(true, false);
+                                let _ = Self::dispatch_payload(&mut guard, &cap_pkt, false, None);
+                            }
+                            let vis_pkt = crate::cursor::encode_cursor_visibility(
+                                guard.state.saved_show_remote_cursor,
+                            );
+                            let _ = Self::dispatch_payload(&mut guard, &vis_pkt, false, None);
                         }
                         let _ = Self::dispatch_payload(&mut guard, b"17", false, None);
                         guard.state.state = "connected".to_string();
@@ -2338,13 +2340,6 @@ impl ControlSession {
                         return;
                     }
                     if let Ok(cmd) = decode_cursor_parts(&fields) {
-                        if matches!(cmd, crate::cursor::CursorCommand::Position { .. })
-                            && guard
-                                .last_local_move_at
-                                .is_some_and(|t| t.elapsed() < Duration::from_millis(300))
-                        {
-                            return;
-                        }
                         if let Some(reply) = guard.cursor.handle_command(cmd) {
                             let _ = Self::dispatch_payload(&mut guard, &reply, false, None);
                         }
@@ -2426,20 +2421,12 @@ impl ControlSession {
     pub fn send_input(&self, mut event: InputEvent) -> Result<Vec<u8>, String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if event.event_type == "move" {
-            guard.last_local_move_at = Some(Instant::now());
             let bounds = guard
                 .screen
                 .layout
                 .active_bounds(&guard.screen.monitor_selection);
             event.x = event.x.saturating_add(bounds.left);
             event.y = event.y.saturating_add(bounds.top);
-            let _ = guard
-                .cursor
-                .handle_command(crate::cursor::CursorCommand::Position {
-                    x: event.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                    y: event.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                });
-            Self::sync_state_fields(&mut guard);
         }
         let payload = event.to_wire()?;
         Self::dispatch_payload(&mut guard, &payload, false, Some(event))?;
@@ -2750,6 +2737,12 @@ impl ControlSession {
         guard.state.saved_toolbar_collapsed = creds.toolbar_collapsed;
         guard.state.saved_minimize_to_tray = creds.minimize_to_tray;
         guard.state.saved_show_remote_cursor = creds.show_remote_cursor;
+        if let Some(show) = show_remote_cursor {
+            if guard.login_acknowledged && guard.e2e.is_enabled() {
+                let vis_pkt = crate::cursor::encode_cursor_visibility(show);
+                let _ = Self::dispatch_payload(&mut guard, &vis_pkt, false, None);
+            }
+        }
         Ok(())
     }
 
@@ -3467,13 +3460,6 @@ impl ControlSession {
             .active_bounds(&guard.screen.monitor_selection);
         let rx = x.saturating_add(bounds.left);
         let ry = y.saturating_add(bounds.top);
-        let _ = guard
-            .cursor
-            .handle_command(crate::cursor::CursorCommand::Position {
-                x: rx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                y: ry.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            });
-        Self::sync_state_fields(&mut guard);
         let payload = mouse_move(rx, ry)?;
         Self::dispatch_payload(&mut guard, &payload, false, None)?;
         Ok(payload)
@@ -4032,6 +4018,189 @@ mod tests {
 
         session.handle_session_payload(&init_pkt);
         assert!(!session.snapshot().cursor_has_position);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_local_move_never_fabricates_or_drops_remote_cursor_position() {
+        let session = ControlSession::new();
+        let init_pkt = encode_byte_array_fields(&[
+            &[0u8][..],
+            &800i32.to_le_bytes()[..],
+            &600i32.to_le_bytes()[..],
+            &[][..],
+        ])
+        .unwrap();
+        session.handle_session_payload(&init_pkt);
+
+        session
+            .send_input(InputEvent {
+                event_type: "move".to_string(),
+                x: 150,
+                y: 250,
+                ..InputEvent::default()
+            })
+            .unwrap();
+        let after_send_input = session.snapshot();
+        assert!(!after_send_input.cursor_has_position);
+        assert_eq!(
+            (after_send_input.cursor_x, after_send_input.cursor_y),
+            (0, 0)
+        );
+
+        session.move_pointer(333, 444).unwrap();
+        let after_move_ptr = session.snapshot();
+        assert!(!after_move_ptr.cursor_has_position);
+        assert_eq!((after_move_ptr.cursor_x, after_move_ptr.cursor_y), (0, 0));
+
+        let remote_pos_1 = crate::cursor::encode_cursor_position(410, 520);
+        session.handle_session_payload(&remote_pos_1);
+        let after_remote = session.snapshot();
+        assert!(after_remote.cursor_has_position);
+        assert_eq!((after_remote.cursor_x, after_remote.cursor_y), (410, 520));
+
+        session
+            .send_input(InputEvent {
+                event_type: "move".to_string(),
+                x: 12,
+                y: 34,
+                ..InputEvent::default()
+            })
+            .unwrap();
+        session.move_pointer(56, 78).unwrap();
+        let preserved = session.snapshot();
+        assert_eq!((preserved.cursor_x, preserved.cursor_y), (410, 520));
+    }
+
+    #[test]
+    fn test_remote_shape_selection_and_position_populate_snapshot() {
+        let session = ControlSession::new();
+        let init_pkt = encode_byte_array_fields(&[
+            &[0u8][..],
+            &800i32.to_le_bytes()[..],
+            &600i32.to_le_bytes()[..],
+            &[][..],
+        ])
+        .unwrap();
+        session.handle_session_payload(&init_pkt);
+
+        let cursor = crate::cursor::RgbaCursor {
+            width: 3,
+            height: 2,
+            hot_x: 1,
+            hot_y: 1,
+            rgba: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 128, 0,
+                0, 0, 0,
+            ],
+        };
+        let hash = crate::cursor::compute_cursor_hash(&cursor);
+        let cur_bytes = crate::cursor::encode_cur_from_rgba(&cursor).unwrap();
+        let shape_pkt = crate::cursor::encode_cursor_shape(hash, &cur_bytes).unwrap();
+        let sel_pkt = crate::cursor::encode_cursor_selection(hash);
+        let pos_pkt = crate::cursor::encode_cursor_position(321, 123);
+
+        session.handle_session_payload(&shape_pkt);
+        session.handle_session_payload(&sel_pkt);
+        session.handle_session_payload(&pos_pkt);
+
+        let snap = session.snapshot();
+        assert_eq!(snap.cursor_hash, Some(hash));
+        assert_eq!(snap.cursor_hot_x, 1);
+        assert_eq!(snap.cursor_hot_y, 1);
+        assert_eq!(snap.cursor_width, 3);
+        assert_eq!(snap.cursor_height, 2);
+        assert_eq!(snap.cursor_x, 321);
+        assert_eq!(snap.cursor_y, 123);
+        assert!(snap.cursor_has_position);
+        assert!(snap.cursor_png_base64.is_some());
+    }
+
+    #[test]
+    fn test_cursor_visibility_sent_only_when_e2e_enabled() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ultradesk-cursor-vis-test-{}-{}",
+            std::process::id(),
+            random_digits(8)
+        ));
+        let temp_path = temp_dir.join("credentials.json");
+
+        let plain_session = ControlSession::new();
+        {
+            let mut guard = plain_session.inner.lock().unwrap();
+            guard.credentials_path = temp_path.clone();
+        }
+        let init_pkt = encode_byte_array_fields(&[
+            &[0u8][..],
+            &800i32.to_le_bytes()[..],
+            &600i32.to_le_bytes()[..],
+            &[][..],
+        ])
+        .unwrap();
+        plain_session.handle_session_payload(&init_pkt);
+        plain_session
+            .update_ui_preferences(None, None, None, None, Some(false))
+            .unwrap();
+        {
+            let guard = plain_session.inner.lock().unwrap();
+            for (pkt, _, _) in &guard.outbound_queue {
+                if let Ok(fields) = decode_byte_array_fields(pkt) {
+                    assert_eq!(crate::cursor::decode_cursor_visibility(&fields), None);
+                }
+            }
+        }
+
+        let e2e_session = ControlSession::new();
+        {
+            let mut guard = e2e_session.inner.lock().unwrap();
+            guard.credentials_path = temp_path.clone();
+            guard.state.saved_show_remote_cursor = false;
+            let cipher = crate::e2e::E2eSessionCipher::new(
+                &[9u8; 32],
+                "0102030405060708".to_string(),
+                crate::e2e::E2eRole::Viewer,
+            );
+            guard.e2e = crate::e2e::E2eNegotiationState::Established(cipher);
+        }
+        let mut host_cipher = crate::e2e::E2eSessionCipher::new(
+            &[9u8; 32],
+            "0102030405060708".to_string(),
+            crate::e2e::E2eRole::Host,
+        );
+        let sealed_init = host_cipher.seal(&init_pkt, false);
+        e2e_session.handle_session_payload(&sealed_init);
+        {
+            let mut guard = e2e_session.inner.lock().unwrap();
+            let vis_msgs: Vec<bool> = guard
+                .outbound_queue
+                .iter()
+                .filter_map(|(pkt, _, _)| {
+                    decode_byte_array_fields(pkt)
+                        .ok()
+                        .and_then(|f| crate::cursor::decode_cursor_visibility(&f))
+                })
+                .collect();
+            assert_eq!(vis_msgs, vec![false]);
+            guard.outbound_queue.clear();
+        }
+
+        e2e_session
+            .update_ui_preferences(None, None, None, None, Some(true))
+            .unwrap();
+        {
+            let guard = e2e_session.inner.lock().unwrap();
+            let vis_msgs: Vec<bool> = guard
+                .outbound_queue
+                .iter()
+                .filter_map(|(pkt, _, _)| {
+                    decode_byte_array_fields(pkt)
+                        .ok()
+                        .and_then(|f| crate::cursor::decode_cursor_visibility(&f))
+                })
+                .collect();
+            assert_eq!(vis_msgs, vec![true]);
+        }
+
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }

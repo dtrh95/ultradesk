@@ -60,11 +60,6 @@ const HIDDEN_CURSOR_VIEW: RemoteCursorOverlayView = {
             aria-hidden="true"
             [style.transform]="'translate3d(' + rc.left + 'px, ' + rc.top + 'px, 0)'"
           >
-            <span
-              class="remote-cursor-ring"
-              [style.left.px]="rc.hotX"
-              [style.top.px]="rc.hotY"
-            ></span>
             @if (rc.pngBase64) {
               <img
                 class="remote-cursor-img"
@@ -74,6 +69,11 @@ const HIDDEN_CURSOR_VIEW: RemoteCursorOverlayView = {
                 alt=""
               />
             } @else {
+              <span
+                class="remote-cursor-ring"
+                [style.left.px]="rc.hotX"
+                [style.top.px]="rc.hotY"
+              ></span>
               <svg
                 class="remote-cursor-svg"
                 [attr.width]="rc.width"
@@ -130,13 +130,14 @@ export class CanvasStageComponent implements AfterViewInit, OnDestroy {
       return HIDDEN_CURSOR_VIEW;
     }
     const projection = computeCanvasContentRect(canvasRect, canvas.width, canvas.height);
+    const hasPng = Boolean(snap.cursor_png_base64);
     const projected = projectRemoteCursorToStage(
       snap.cursor_x,
       snap.cursor_y,
-      snap.cursor_hot_x,
-      snap.cursor_hot_y,
-      snap.cursor_width,
-      snap.cursor_height,
+      hasPng ? snap.cursor_hot_x : 0,
+      hasPng ? snap.cursor_hot_y : 0,
+      hasPng ? snap.cursor_width : 0,
+      hasPng ? snap.cursor_height : 0,
       projection,
       stageRect.left,
       stageRect.top,

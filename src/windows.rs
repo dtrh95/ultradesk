@@ -401,13 +401,177 @@ pub fn configure_no_window(cmd: &mut std::process::Command) {
     let _ = cmd;
 }
 
+fn pack_channels_to_rgba(r: &[u8], g: &[u8], b: &[u8], a: &[u8]) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(r.len() * 4);
+    for i in 0..r.len() {
+        rgba.extend_from_slice(&[r[i], g[i], b[i], a[i]]);
+    }
+    rgba
+}
+
+pub fn windows_color_cursor_to_rgba(
+    width: u32,
+    height: u32,
+    hot_x: u16,
+    hot_y: u16,
+    bgra_top_down: &[u8],
+    mask_1bpp_top_down: Option<&[u8]>,
+) -> Option<crate::cursor::RgbaCursor> {
+    if !(1..=256).contains(&width) || !(1..=256).contains(&height) {
+        return None;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let expected_bgra = w.checked_mul(h)?.checked_mul(4)?;
+    if bgra_top_down.len() < expected_bgra {
+        return None;
+    }
+    let hot_x = hot_x.min((w - 1) as u16);
+    let hot_y = hot_y.min((h - 1) as u16);
+    let px_count = w * h;
+    let uses_alpha = bgra_top_down[..expected_bgra]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[3] != 0);
+
+    if uses_alpha {
+        let mut rgba = Vec::with_capacity(expected_bgra);
+        for px in bgra_top_down[..expected_bgra].as_chunks::<4>().0 {
+            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+        return Some(crate::cursor::RgbaCursor {
+            width,
+            height,
+            hot_x,
+            hot_y,
+            rgba,
+        });
+    }
+
+    let mask_stride = w.div_ceil(32) * 4;
+    if let Some(mask) = mask_1bpp_top_down {
+        if mask.len() < mask_stride * h {
+            return None;
+        }
+    }
+
+    let mut r_buf = vec![0u8; px_count];
+    let mut g_buf = vec![0u8; px_count];
+    let mut b_buf = vec![0u8; px_count];
+    let mut a_buf = vec![255u8; px_count];
+    let mut inverted = vec![false; px_count];
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let off = idx * 4;
+            let b = bgra_top_down[off];
+            let g = bgra_top_down[off + 1];
+            let r = bgra_top_down[off + 2];
+            if let Some(mask) = mask_1bpp_top_down {
+                let mask_bit = (mask[y * mask_stride + x / 8] & (0x80 >> (x % 8))) != 0;
+                if mask_bit {
+                    if b != 0 || g != 0 || r != 0 {
+                        inverted[idx] = true;
+                    }
+                    a_buf[idx] = 0;
+                    continue;
+                }
+            }
+            r_buf[idx] = r;
+            g_buf[idx] = g;
+            b_buf[idx] = b;
+        }
+    }
+
+    crate::cursor::apply_inverted_outline_rgba(
+        &mut r_buf, &mut g_buf, &mut b_buf, &mut a_buf, &inverted, w, h,
+    );
+
+    Some(crate::cursor::RgbaCursor {
+        width,
+        height,
+        hot_x,
+        hot_y,
+        rgba: pack_channels_to_rgba(&r_buf, &g_buf, &b_buf, &a_buf),
+    })
+}
+
+pub fn windows_mono_cursor_to_rgba(
+    width: u32,
+    height: u32,
+    hot_x: u16,
+    hot_y: u16,
+    and_mask_top_down: &[u8],
+    xor_mask_top_down: &[u8],
+) -> Option<crate::cursor::RgbaCursor> {
+    if !(1..=256).contains(&width) || !(1..=256).contains(&height) {
+        return None;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let mask_stride = w.div_ceil(32) * 4;
+    let required_mask = mask_stride.checked_mul(h)?;
+    if and_mask_top_down.len() < required_mask || xor_mask_top_down.len() < required_mask {
+        return None;
+    }
+    let hot_x = hot_x.min((w - 1) as u16);
+    let hot_y = hot_y.min((h - 1) as u16);
+    let px_count = w * h;
+
+    let mut r_buf = vec![0u8; px_count];
+    let mut g_buf = vec![0u8; px_count];
+    let mut b_buf = vec![0u8; px_count];
+    let mut a_buf = vec![0u8; px_count];
+    let mut inverted = vec![false; px_count];
+
+    for y in 0..h {
+        let row_off = y * mask_stride;
+        for x in 0..w {
+            let byte_idx = row_off + x / 8;
+            let bit = 0x80 >> (x % 8);
+            let and_one = (and_mask_top_down[byte_idx] & bit) != 0;
+            let xor_one = (xor_mask_top_down[byte_idx] & bit) != 0;
+            let idx = y * w + x;
+            match (and_one, xor_one) {
+                (true, false) => {}
+                (false, false) => {
+                    a_buf[idx] = 255;
+                }
+                (false, true) => {
+                    r_buf[idx] = 255;
+                    g_buf[idx] = 255;
+                    b_buf[idx] = 255;
+                    a_buf[idx] = 255;
+                }
+                (true, true) => {
+                    inverted[idx] = true;
+                }
+            }
+        }
+    }
+
+    crate::cursor::apply_inverted_outline_rgba(
+        &mut r_buf, &mut g_buf, &mut b_buf, &mut a_buf, &inverted, w, h,
+    );
+
+    Some(crate::cursor::RgbaCursor {
+        width,
+        height,
+        hot_x,
+        hot_y,
+        rgba: pack_channels_to_rgba(&r_buf, &g_buf, &b_buf, &a_buf),
+    })
+}
+
 #[cfg(target_os = "windows")]
 mod win32 {
     use super::{
         bgra_top_down_to_rgb555, from_utf16_null_terminated, normalize_virtual_desktop_coord,
-        utf16_null_terminated,
+        utf16_null_terminated, windows_color_cursor_to_rgba, windows_mono_cursor_to_rgba,
     };
-    use crate::host::{Capturer, Injector};
+    use crate::host::{CapturedCursor, Capturer, Injector};
     use crate::input::{decode_host_input, HostInputEvent, KEY_DOWN, SYS_KEY_DOWN, VK_PACKET};
     use crate::screen::{MonitorRect, MAX_DISPLAY_HEIGHT, MAX_DISPLAY_PIXELS, MAX_DISPLAY_WIDTH};
     use std::ffi::c_void;
@@ -562,6 +726,44 @@ mod win32 {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct WinBitmapInfoMono {
+        bmi_header: WinBitmapInfoHeader,
+        bmi_colors: [WinRgbQuad; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WinCursorInfo {
+        cb_size: u32,
+        flags: u32,
+        h_cursor: *mut c_void,
+        pt_screen_pos: WinPoint,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WinIconInfo {
+        f_icon: i32,
+        x_hotspot: u32,
+        y_hotspot: u32,
+        hbm_mask: *mut c_void,
+        hbm_color: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WinBitmap {
+        bm_type: i32,
+        bm_width: i32,
+        bm_height: i32,
+        bm_width_bytes: i32,
+        bm_planes: u16,
+        bm_bits_pixel: u16,
+        bm_bits: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct WinMouseInput {
         dx: i32,
         dy: i32,
@@ -677,6 +879,8 @@ mod win32 {
         fn GetDC(hwnd: *mut c_void) -> *mut c_void;
         fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
         fn GetCursorPos(lp_point: *mut WinPoint) -> i32;
+        fn GetCursorInfo(pci: *mut WinCursorInfo) -> i32;
+        fn GetIconInfo(h_icon: *mut c_void, piconinfo: *mut WinIconInfo) -> i32;
         fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
         fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
         fn SetWindowsHookExW(
@@ -735,6 +939,16 @@ mod win32 {
             h_section: *mut c_void,
             offset: u32,
         ) -> *mut c_void;
+        fn GetObjectW(h: *mut c_void, c: i32, pv: *mut c_void) -> i32;
+        fn GetDIBits(
+            hdc: *mut c_void,
+            hbm: *mut c_void,
+            start: u32,
+            c_lines: u32,
+            lpv_bits: *mut c_void,
+            lpbmi: *mut c_void,
+            usage: u32,
+        ) -> i32;
         fn GdiFlush() -> i32;
     }
 
@@ -937,6 +1151,124 @@ mod win32 {
         }
     }
 
+    struct GdiObjectGuard(*mut c_void);
+
+    impl Drop for GdiObjectGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = DeleteObject(self.0);
+                }
+            }
+        }
+    }
+
+    unsafe fn get_bitmap_info(hbm: *mut c_void) -> Option<WinBitmap> {
+        if hbm.is_null() {
+            return None;
+        }
+        let mut bm = std::mem::zeroed::<WinBitmap>();
+        let sz = std::mem::size_of::<WinBitmap>() as i32;
+        if GetObjectW(hbm, sz, &mut bm as *mut WinBitmap as *mut c_void) < sz {
+            return None;
+        }
+        Some(bm)
+    }
+
+    unsafe fn read_dib_1bpp(hdc: *mut c_void, hbm: *mut c_void, w: u32, h: u32) -> Option<Vec<u8>> {
+        let stride = (w as usize).div_ceil(32) * 4;
+        let len = stride.checked_mul(h as usize)?;
+        let mut buf = vec![0u8; len];
+        let mut bmi = WinBitmapInfoMono {
+            bmi_header: WinBitmapInfoHeader {
+                bi_size: std::mem::size_of::<WinBitmapInfoHeader>() as u32,
+                bi_width: w as i32,
+                bi_height: -(h as i32),
+                bi_planes: 1,
+                bi_bit_count: 1,
+                bi_compression: BI_RGB,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 2,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [
+                WinRgbQuad {
+                    rgb_blue: 0,
+                    rgb_green: 0,
+                    rgb_red: 0,
+                    rgb_reserved: 0,
+                },
+                WinRgbQuad {
+                    rgb_blue: 255,
+                    rgb_green: 255,
+                    rgb_red: 255,
+                    rgb_reserved: 0,
+                },
+            ],
+        };
+        let got = GetDIBits(
+            hdc,
+            hbm,
+            0,
+            h,
+            buf.as_mut_ptr() as *mut c_void,
+            &mut bmi as *mut WinBitmapInfoMono as *mut c_void,
+            DIB_RGB_COLORS,
+        );
+        if got == 0 {
+            return None;
+        }
+        if bmi.bmi_colors[0].rgb_red > 128 && bmi.bmi_colors[1].rgb_red <= 128 {
+            for byte in &mut buf {
+                *byte = !*byte;
+            }
+        }
+        Some(buf)
+    }
+
+    unsafe fn read_dib_32bpp(
+        hdc: *mut c_void,
+        hbm: *mut c_void,
+        w: u32,
+        h: u32,
+    ) -> Option<Vec<u8>> {
+        let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        let mut buf = vec![0u8; len];
+        let mut bmi = WinBitmapInfo {
+            bmi_header: WinBitmapInfoHeader {
+                bi_size: std::mem::size_of::<WinBitmapInfoHeader>() as u32,
+                bi_width: w as i32,
+                bi_height: -(h as i32),
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: BI_RGB,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [WinRgbQuad {
+                rgb_blue: 0,
+                rgb_green: 0,
+                rgb_red: 0,
+                rgb_reserved: 0,
+            }],
+        };
+        let got = GetDIBits(
+            hdc,
+            hbm,
+            0,
+            h,
+            buf.as_mut_ptr() as *mut c_void,
+            &mut bmi as *mut WinBitmapInfo as *mut c_void,
+            DIB_RGB_COLORS,
+        );
+        (got != 0).then_some(buf)
+    }
+
     unsafe extern "system" fn enum_monitor_cb(
         hmonitor: *mut c_void,
         _hdc: *mut c_void,
@@ -984,6 +1316,7 @@ mod win32 {
         dib_bits: *mut c_void,
         dib_width: u32,
         dib_height: u32,
+        cached_hcursor: Option<(usize, i32, crate::cursor::RgbaCursor)>,
     }
 
     unsafe impl Send for WindowsCapturer {}
@@ -1007,7 +1340,76 @@ mod win32 {
                     dib_bits: null_mut(),
                     dib_width: 0,
                     dib_height: 0,
+                    cached_hcursor: None,
                 })
+            }
+        }
+
+        unsafe fn capture_cursor_shape(
+            &self,
+            h_cursor: *mut c_void,
+        ) -> Option<crate::cursor::RgbaCursor> {
+            let mut ii = std::mem::zeroed::<WinIconInfo>();
+            if GetIconInfo(h_cursor, &mut ii) == 0 {
+                return None;
+            }
+            let _mask_guard = GdiObjectGuard(ii.hbm_mask);
+            let _color_guard = GdiObjectGuard(ii.hbm_color);
+
+            let hot_x = ii.x_hotspot.min(u16::MAX as u32) as u16;
+            let hot_y = ii.y_hotspot.min(u16::MAX as u32) as u16;
+            if !ii.hbm_color.is_null() {
+                let color_bm = get_bitmap_info(ii.hbm_color)?;
+                if color_bm.bm_width <= 0
+                    || color_bm.bm_height <= 0
+                    || color_bm.bm_width > 256
+                    || color_bm.bm_height > 256
+                {
+                    return None;
+                }
+                let w = color_bm.bm_width as u32;
+                let h = color_bm.bm_height as u32;
+                let bgra = read_dib_32bpp(self.mem_dc, ii.hbm_color, w, h)?;
+                let mask = if let Some(mask_bm) = get_bitmap_info(ii.hbm_mask) {
+                    if mask_bm.bm_width == color_bm.bm_width
+                        && mask_bm.bm_height >= color_bm.bm_height
+                    {
+                        read_dib_1bpp(self.mem_dc, ii.hbm_mask, w, mask_bm.bm_height as u32)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                windows_color_cursor_to_rgba(w, h, hot_x, hot_y, &bgra, mask.as_deref())
+            } else {
+                let mask_bm = get_bitmap_info(ii.hbm_mask)?;
+                if mask_bm.bm_width <= 0
+                    || mask_bm.bm_height < 2
+                    || mask_bm.bm_height % 2 != 0
+                    || mask_bm.bm_width > 256
+                {
+                    return None;
+                }
+                let w = mask_bm.bm_width as u32;
+                let h = (mask_bm.bm_height / 2) as u32;
+                if h > 256 {
+                    return None;
+                }
+                let full_mask =
+                    read_dib_1bpp(self.mem_dc, ii.hbm_mask, w, mask_bm.bm_height as u32)?;
+                let half_bytes = (w as usize).div_ceil(32) * 4 * (h as usize);
+                if full_mask.len() < half_bytes * 2 {
+                    return None;
+                }
+                windows_mono_cursor_to_rgba(
+                    w,
+                    h,
+                    hot_x,
+                    hot_y,
+                    &full_mask[..half_bytes],
+                    &full_mask[half_bytes..half_bytes * 2],
+                )
             }
         }
 
@@ -1157,6 +1559,45 @@ mod win32 {
         fn cursor_position(&mut self) -> Option<(i32, i32)> {
             let mut pt = WinPoint { x: 0, y: 0 };
             unsafe { (GetCursorPos(&mut pt) != 0).then_some((pt.x, pt.y)) }
+        }
+
+        fn cursor_snapshot(&mut self) -> Option<CapturedCursor> {
+            unsafe {
+                let mut ci = WinCursorInfo {
+                    cb_size: std::mem::size_of::<WinCursorInfo>() as u32,
+                    flags: 0,
+                    h_cursor: null_mut(),
+                    pt_screen_pos: WinPoint { x: 0, y: 0 },
+                };
+                if GetCursorInfo(&mut ci) == 0 {
+                    return self.cursor_position().map(|(x, y)| CapturedCursor {
+                        x,
+                        y,
+                        shape: None,
+                    });
+                }
+                let x = ci.pt_screen_pos.x;
+                let y = ci.pt_screen_pos.y;
+                if ci.h_cursor.is_null() {
+                    return Some(CapturedCursor { x, y, shape: None });
+                }
+                let key = ci.h_cursor as usize;
+                if let Some((cached_key, hash, cur)) = &self.cached_hcursor {
+                    if *cached_key == key {
+                        return Some(CapturedCursor {
+                            x,
+                            y,
+                            shape: Some((*hash, cur.clone())),
+                        });
+                    }
+                }
+                let shape = self.capture_cursor_shape(ci.h_cursor).map(|cur| {
+                    let hash = crate::cursor::compute_cursor_hash(&cur);
+                    self.cached_hcursor = Some((key, hash, cur.clone()));
+                    (hash, cur)
+                });
+                Some(CapturedCursor { x, y, shape })
+            }
         }
     }
 
@@ -2195,5 +2636,55 @@ Ethernet adapter Ethernet:\r\n\
         assert_eq!(parse_hook_event_line("K 256 1 0"), None);
         assert_eq!(parse_hook_event_line("X 91 1 0"), None);
         assert_eq!(parse_hook_event_line("K 91 2 0"), None);
+    }
+
+    #[test]
+    fn test_windows_color_cursor_alpha_and_mask_and_cur_roundtrip() {
+        let argb_bgra = vec![0, 0, 255, 255, 0, 255, 0, 128, 0, 0, 0, 0, 255, 0, 0, 255];
+        let argb_cur = windows_color_cursor_to_rgba(2, 2, 1, 0, &argb_bgra, None).unwrap();
+        assert_eq!(
+            argb_cur.rgba,
+            vec![255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 0, 0, 0, 0, 255, 255,]
+        );
+        let cur_bytes = crate::cursor::encode_cur_from_rgba(&argb_cur).unwrap();
+        assert_eq!(
+            crate::cursor::decode_cur_to_rgba(&cur_bytes).unwrap(),
+            argb_cur
+        );
+
+        let zero_alpha_bgra = vec![
+            255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let and_mask = vec![0x60, 0, 0, 0, 0x60, 0, 0, 0];
+        let masked_cur =
+            windows_color_cursor_to_rgba(3, 2, 0, 0, &zero_alpha_bgra, Some(&and_mask)).unwrap();
+        assert_eq!(
+            masked_cur.rgba,
+            vec![
+                0, 0, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0,
+                0, 255,
+            ]
+        );
+        let masked_cur_bytes = crate::cursor::encode_cur_from_rgba(&masked_cur).unwrap();
+        assert_eq!(
+            crate::cursor::decode_cur_to_rgba(&masked_cur_bytes).unwrap(),
+            masked_cur
+        );
+    }
+
+    #[test]
+    fn test_windows_mono_ibeam_cursor_and_cur_roundtrip() {
+        let and_mask = vec![0x80, 0, 0, 0, 0xE0, 0, 0, 0, 0xE0, 0, 0, 0];
+        let xor_mask = vec![0x20, 0, 0, 0, 0x40, 0, 0, 0, 0x00, 0, 0, 0];
+        let mono = windows_mono_cursor_to_rgba(3, 3, 1, 1, &and_mask, &xor_mask).unwrap();
+        assert_eq!(
+            mono.rgba,
+            vec![
+                0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0,
+                0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0,
+            ]
+        );
+        let cur_bytes = crate::cursor::encode_cur_from_rgba(&mono).unwrap();
+        assert_eq!(crate::cursor::decode_cur_to_rgba(&cur_bytes).unwrap(), mono);
     }
 }

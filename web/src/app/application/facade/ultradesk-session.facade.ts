@@ -7,7 +7,11 @@ import {
   ThemeMode,
   ToolTab,
 } from '../../domain/models/preferences.model';
-import { MacOsPermissionKind, SavedRemote } from '../../domain/models/session.model';
+import {
+  MacOsPermissionKind,
+  SavedRemote,
+  SessionSnapshot,
+} from '../../domain/models/session.model';
 import {
   computeNextCycledMonitorSelection,
   normalizeSelectedIndices,
@@ -136,6 +140,7 @@ export class UltraDeskSessionFacade {
   registerCanvas(canvas: HTMLCanvasElement): void {
     this.canvasEl = canvas;
     this.canvasCtx = canvas.getContext('2d', { alpha: false }) ?? canvas.getContext('2d');
+    this.syncCanvasCursor(this.store.snapshot());
     this.drawIdleCanvas();
   }
 
@@ -234,6 +239,7 @@ export class UltraDeskSessionFacade {
     const next = Boolean(enabled);
     this.store.showRemoteCursor.set(next);
     this.storage.saveShowRemoteCursor(next);
+    this.syncCanvasCursor(this.store.snapshot());
     if (persist && this.prefsHydrated) {
       void this.http
         .postJson('/preferences', { show_remote_cursor: next }, this.store.t('err_failed'))
@@ -1015,13 +1021,7 @@ export class UltraDeskSessionFacade {
         this.lastApprovalAutoOpened = false;
       }
 
-      this.syncCanvasCursor(
-        s.frames,
-        s.cursor_png_base64,
-        s.cursor_hash,
-        s.cursor_hot_x,
-        s.cursor_hot_y,
-      );
+      this.syncCanvasCursor(s);
       await this.audioPlayer.pollAndPlayAudio(s.audio_chunks_received, this.store.audioPlaying());
 
       if (!s.frames) {
@@ -1035,23 +1035,25 @@ export class UltraDeskSessionFacade {
     }
   }
 
-  private syncCanvasCursor(
-    frames: number,
-    cursorPngBase64: string,
-    cursorHash: number | string | null,
-    hotX: number,
-    hotY: number,
-  ): void {
+  private syncCanvasCursor(snap: SessionSnapshot | null): void {
     const screen = this.canvasEl;
     if (!screen) {
       return;
     }
-    if (frames > 0 && cursorPngBase64) {
-      if (cursorHash !== this.lastCursorHash) {
-        this.lastCursorHash = cursorHash;
-        screen.style.cursor = `url("data:image/png;base64,${cursorPngBase64}") ${hotX} ${hotY}, default`;
+    if (this.store.showRemoteCursor() && snap?.cursor_has_position) {
+      if (this.lastCursorHash !== null || screen.style.cursor !== 'default') {
+        this.lastCursorHash = null;
+        screen.style.cursor = 'default';
       }
-    } else if (this.lastCursorHash !== null) {
+      return;
+    }
+    if (snap && snap.frames > 0 && snap.cursor_png_base64) {
+      const cursorKey = snap.cursor_hash ?? snap.cursor_png_base64;
+      if (cursorKey !== this.lastCursorHash) {
+        this.lastCursorHash = cursorKey;
+        screen.style.cursor = `url("data:image/png;base64,${snap.cursor_png_base64}") ${snap.cursor_hot_x} ${snap.cursor_hot_y}, default`;
+      }
+    } else if (this.lastCursorHash !== null || screen.style.cursor !== 'default') {
       this.lastCursorHash = null;
       screen.style.cursor = 'default';
     }

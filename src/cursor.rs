@@ -3,6 +3,7 @@ use std::collections::{HashMap, VecDeque};
 
 pub const IGNORED_SELECTION_HASH: i32 = 0xb84d1a70u32 as i32;
 pub const MAX_CURSOR_FILE_BYTES: usize = 2 * 1024 * 1024;
+pub const PACKET_CURSOR_VISIBILITY: u8 = 57;
 
 pub fn shape_request(hash: i32) -> Vec<u8> {
     format!("4|||{hash}").into_bytes()
@@ -11,6 +12,187 @@ pub fn shape_request(hash: i32) -> Vec<u8> {
 pub fn encode_cursor_position(x: i16, y: i16) -> Vec<u8> {
     crate::protocol::encode_byte_array_fields(&[&[28u8], &x.to_le_bytes(), &y.to_le_bytes()])
         .unwrap_or_default()
+}
+
+pub fn encode_cursor_visibility(show: bool) -> Vec<u8> {
+    crate::protocol::encode_byte_array_fields(&[&[PACKET_CURSOR_VISIBILITY], &[u8::from(show)]])
+        .unwrap_or_default()
+}
+
+pub fn decode_cursor_visibility(fields: &[Vec<u8>]) -> Option<bool> {
+    if fields.len() < 2
+        || fields[0].as_slice() != [PACKET_CURSOR_VISIBILITY]
+        || fields[1].len() != 1
+    {
+        return None;
+    }
+    Some(fields[1][0] != 0)
+}
+
+pub fn encode_cursor_selection(hash: i32) -> Vec<u8> {
+    crate::protocol::encode_byte_array_fields(&[&[3u8], &hash.to_le_bytes()]).unwrap_or_default()
+}
+
+pub fn encode_cursor_shape(hash: i32, cur_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if cur_bytes.is_empty() || cur_bytes.len() > MAX_CURSOR_FILE_BYTES {
+        return Err("Cursor file bytes outside valid size range".to_string());
+    }
+    let compressed = zstd::bulk::compress(cur_bytes, 1)
+        .map_err(|e| format!("Zstd cursor compress error: {}", e))?;
+    let expected = cur_bytes.len() as i32;
+    crate::protocol::encode_byte_array_fields(&[
+        &[4u8],
+        &hash.to_le_bytes(),
+        &expected.to_le_bytes(),
+        &compressed,
+    ])
+}
+
+pub fn compute_cursor_hash(cursor: &RgbaCursor) -> i32 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&cursor.width.to_le_bytes());
+    mix(&cursor.height.to_le_bytes());
+    mix(&cursor.hot_x.to_le_bytes());
+    mix(&cursor.hot_y.to_le_bytes());
+    mix(&(cursor.rgba.len() as u64).to_le_bytes());
+    mix(&cursor.rgba);
+    let folded = ((h >> 32) ^ h) as i32;
+    if folded == IGNORED_SELECTION_HASH {
+        folded ^ 1
+    } else {
+        folded
+    }
+}
+
+pub fn apply_inverted_outline_rgba(
+    r: &mut [u8],
+    g: &mut [u8],
+    b: &mut [u8],
+    a: &mut [u8],
+    inverted: &[bool],
+    width: usize,
+    height: usize,
+) {
+    let Some(pixel_count) = width.checked_mul(height) else {
+        return;
+    };
+    if r.len() < pixel_count
+        || g.len() < pixel_count
+        || b.len() < pixel_count
+        || a.len() < pixel_count
+        || inverted.len() < pixel_count
+    {
+        return;
+    }
+    for y in 0..height {
+        for x in 0..width {
+            let idx = y * width + x;
+            if !inverted[idx] {
+                continue;
+            }
+            r[idx] = 255;
+            g[idx] = 255;
+            b[idx] = 255;
+            a[idx] = 255;
+            for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
+                let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                if nx >= 0 && ny >= 0 && (nx as usize) < width && (ny as usize) < height {
+                    let n = ny as usize * width + nx as usize;
+                    if !inverted[n] && a[n] == 0 {
+                        r[n] = 0;
+                        g[n] = 0;
+                        b[n] = 0;
+                        a[n] = 255;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn encode_cur_from_rgba(cursor: &RgbaCursor) -> Result<Vec<u8>, String> {
+    if !(1..=256).contains(&cursor.width) || !(1..=256).contains(&cursor.height) {
+        return Err("Cursor dimensions must be in 1..=256".to_string());
+    }
+    let width = cursor.width as usize;
+    let height = cursor.height as usize;
+    let expected_rgba = width
+        .checked_mul(height)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Cursor pixel buffer overflow".to_string())?;
+    if cursor.rgba.len() != expected_rgba {
+        return Err("Cursor RGBA buffer length does not match dimensions".to_string());
+    }
+
+    let hot_x = cursor.hot_x.min((width - 1) as u16);
+    let hot_y = cursor.hot_y.min((height - 1) as u16);
+    let px_stride = width * 4;
+    let mask_stride = width.div_ceil(32) * 4;
+    let px_bytes = px_stride * height;
+    let mask_bytes = mask_stride * height;
+    let dib_size = 40 + px_bytes + mask_bytes;
+    let has_any_alpha = cursor.rgba.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
+
+    let mut out = Vec::with_capacity(22 + dib_size);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.push(if width == 256 { 0 } else { width as u8 });
+    out.push(if height == 256 { 0 } else { height as u8 });
+    out.push(0);
+    out.push(0);
+    out.extend_from_slice(&hot_x.to_le_bytes());
+    out.extend_from_slice(&hot_y.to_le_bytes());
+    out.extend_from_slice(&(dib_size as u32).to_le_bytes());
+    out.extend_from_slice(&22u32.to_le_bytes());
+
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&((height * 2) as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&((px_bytes + mask_bytes) as u32).to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    for sy in 0..height {
+        let y = height - 1 - sy;
+        for x in 0..width {
+            let src = (y * width + x) * 4;
+            let a = cursor.rgba[src + 3];
+            if !has_any_alpha {
+                out.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                out.push(cursor.rgba[src + 2]);
+                out.push(cursor.rgba[src + 1]);
+                out.push(cursor.rgba[src]);
+                out.push(a);
+            }
+        }
+    }
+
+    let mask_offset = out.len();
+    out.resize(mask_offset + mask_bytes, 0);
+    for sy in 0..height {
+        let y = height - 1 - sy;
+        let row = &mut out[mask_offset + sy * mask_stride..mask_offset + (sy + 1) * mask_stride];
+        for x in 0..width {
+            if cursor.rgba[(y * width + x) * 4 + 3] == 0 {
+                row[x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+
+    Ok(out)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -246,30 +428,9 @@ fn decode_dib_resource(file: &CursorFile) -> Result<RgbaCursor, String> {
         }
     }
 
-    for y in 0..height {
-        for x in 0..width {
-            let idx = y * width + x;
-            if !inverted[idx] {
-                continue;
-            }
-            r_buf[idx] = 255;
-            g_buf[idx] = 255;
-            b_buf[idx] = 255;
-            a_buf[idx] = 255;
-            for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
-                let (nx, ny) = (x as i64 + dx, y as i64 + dy);
-                if nx >= 0 && ny >= 0 && (nx as usize) < width && (ny as usize) < height {
-                    let n = ny as usize * width + nx as usize;
-                    if !inverted[n] && a_buf[n] == 0 {
-                        r_buf[n] = 0;
-                        g_buf[n] = 0;
-                        b_buf[n] = 0;
-                        a_buf[n] = 255;
-                    }
-                }
-            }
-        }
-    }
+    apply_inverted_outline_rgba(
+        &mut r_buf, &mut g_buf, &mut b_buf, &mut a_buf, &inverted, width, height,
+    );
 
     let mut rgba = Vec::with_capacity(width * height * 4);
     for idx in 0..width * height {
@@ -653,5 +814,126 @@ mod tests {
         mgr.handle_command(CursorCommand::Position { x: -45, y: 120 });
         assert!(mgr.has_position());
         assert_eq!(mgr.position(), (-45, 120));
+    }
+
+    #[test]
+    fn test_encode_cur_from_rgba_roundtrip_alpha_and_all_transparent() {
+        let semi = RgbaCursor {
+            width: 3,
+            height: 2,
+            hot_x: 1,
+            hot_y: 1,
+            rgba: vec![
+                255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 0, 0, 10, 20, 30, 64, 0, 0, 255, 255, 42, 99,
+                17, 0,
+            ],
+        };
+        let cur_bytes = encode_cur_from_rgba(&semi).unwrap();
+        let decoded = decode_cur_to_rgba(&cur_bytes).unwrap();
+        assert_eq!(decoded, semi);
+
+        let all_transparent = RgbaCursor {
+            width: 4,
+            height: 4,
+            hot_x: 9,
+            hot_y: 7,
+            rgba: vec![0u8; 4 * 4 * 4],
+        };
+        let cur_trans = encode_cur_from_rgba(&all_transparent).unwrap();
+        let decoded_trans = decode_cur_to_rgba(&cur_trans).unwrap();
+        assert_eq!(decoded_trans.width, 4);
+        assert_eq!(decoded_trans.height, 4);
+        assert_eq!(decoded_trans.hot_x, 3);
+        assert_eq!(decoded_trans.hot_y, 3);
+        assert_eq!(decoded_trans.rgba, all_transparent.rgba);
+
+        let bad_dims = RgbaCursor {
+            width: 0,
+            height: 2,
+            hot_x: 0,
+            hot_y: 0,
+            rgba: Vec::new(),
+        };
+        assert!(encode_cur_from_rgba(&bad_dims).is_err());
+
+        let max_cursor = RgbaCursor {
+            width: 256,
+            height: 256,
+            hot_x: 255,
+            hot_y: 255,
+            rgba: vec![0u8; 256 * 256 * 4],
+        };
+        let max_cur = encode_cur_from_rgba(&max_cursor).unwrap();
+        assert_eq!(decode_cur_to_rgba(&max_cur).unwrap(), max_cursor);
+    }
+
+    #[test]
+    fn test_encode_cursor_selection_shape_and_hash_roundtrip() {
+        let cursor = RgbaCursor {
+            width: 2,
+            height: 2,
+            hot_x: 1,
+            hot_y: 0,
+            rgba: vec![
+                255, 255, 255, 255, 0, 0, 0, 0, 12, 34, 56, 180, 0, 0, 0, 255,
+            ],
+        };
+        let hash = compute_cursor_hash(&cursor);
+        assert_ne!(hash, IGNORED_SELECTION_HASH);
+        assert_eq!(hash, compute_cursor_hash(&cursor));
+
+        let mut changed_hot = cursor.clone();
+        changed_hot.hot_x = 0;
+        assert_ne!(compute_cursor_hash(&changed_hot), hash);
+
+        let cur_bytes = encode_cur_from_rgba(&cursor).unwrap();
+        let sel_wire = encode_cursor_selection(hash);
+        let shape_wire = encode_cursor_shape(hash, &cur_bytes).unwrap();
+
+        let sel_parts = crate::protocol::decode_byte_array_fields(&sel_wire).unwrap();
+        assert_eq!(
+            decode_cursor_parts(&sel_parts).unwrap(),
+            CursorCommand::Selection(hash)
+        );
+
+        let shape_parts = crate::protocol::decode_byte_array_fields(&shape_wire).unwrap();
+        let shape_cmd = decode_cursor_parts(&shape_parts).unwrap();
+        assert_eq!(
+            shape_cmd,
+            CursorCommand::Shape {
+                hash,
+                cursor: cursor.clone()
+            }
+        );
+
+        let mut mgr = CursorManager::default();
+        assert_eq!(
+            mgr.handle_command(decode_cursor_parts(&sel_parts).unwrap()),
+            Some(shape_request(hash))
+        );
+        assert_eq!(mgr.handle_command(shape_cmd), None);
+        assert_eq!(mgr.current_cursor(), Some(&cursor));
+    }
+
+    #[test]
+    fn test_cursor_visibility_packet_roundtrip() {
+        for show in [true, false] {
+            let wire = encode_cursor_visibility(show);
+            let fields = crate::protocol::decode_byte_array_fields(&wire).unwrap();
+            assert_eq!(decode_cursor_visibility(&fields), Some(show));
+        }
+        assert_eq!(
+            decode_cursor_visibility(&[vec![PACKET_CURSOR_VISIBILITY]]),
+            None
+        );
+        assert_eq!(
+            decode_cursor_visibility(&[vec![PACKET_CURSOR_VISIBILITY], vec![]]),
+            None
+        );
+        assert_eq!(
+            decode_cursor_visibility(&[vec![PACKET_CURSOR_VISIBILITY], vec![1, 2]]),
+            None
+        );
+        assert_eq!(decode_cursor_visibility(&[vec![56u8], vec![1u8]]), None);
     }
 }

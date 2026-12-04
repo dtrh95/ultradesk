@@ -28,6 +28,8 @@ use x11rb::protocol::randr::ConnectionExt as _;
 #[cfg(not(target_os = "windows"))]
 use x11rb::protocol::shm::ConnectionExt as _;
 #[cfg(not(target_os = "windows"))]
+use x11rb::protocol::xfixes;
+#[cfg(not(target_os = "windows"))]
 use x11rb::protocol::xproto::{self, ConnectionExt as _, ImageFormat, ImageOrder};
 #[cfg(not(target_os = "windows"))]
 use x11rb::protocol::xtest::ConnectionExt as _;
@@ -993,6 +995,8 @@ pub enum HostAction {
     ClipboardReceived(String),
     FileTransferEvent(crate::file_transfer::FileTransferPacket),
     SessionEnded(String),
+    CursorShapeRequested(i32),
+    SetRemoteCursorVisible(bool),
 }
 
 #[derive(Clone, Debug)]
@@ -1536,6 +1540,14 @@ impl HostCore {
         }
 
         if matches!(self.phase, HostPhase::Starting | HostPhase::Streaming) {
+            let stripped = payload.strip_prefix(b"|||").unwrap_or(payload);
+            if let Some(rest) = stripped.strip_prefix(b"4|||") {
+                let raw = String::from_utf8_lossy(rest);
+                if let Ok(hash) = raw.trim_end_matches('\0').trim().parse::<i32>() {
+                    actions.push(HostAction::CursorShapeRequested(hash));
+                }
+                return actions;
+            }
             if let Ok(fields) = crate::protocol::decode_byte_array_fields(payload) {
                 if self.e2e.is_enabled() {
                     if let Some((supported, request_keyframe)) =
@@ -1556,6 +1568,10 @@ impl HostCore {
                                 actions.push(HostAction::RequestCapture);
                             }
                         }
+                        return actions;
+                    }
+                    if let Some(visible) = crate::cursor::decode_cursor_visibility(&fields) {
+                        actions.push(HostAction::SetRemoteCursorVisible(visible));
                         return actions;
                     }
                 }
@@ -1940,11 +1956,25 @@ impl HostCore {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct CapturedCursor {
+    pub x: i32,
+    pub y: i32,
+    pub shape: Option<(i32, crate::cursor::RgbaCursor)>,
+}
+
 pub trait Capturer: Send {
     fn enumerate_displays(&mut self) -> Result<Vec<MonitorRect>, String>;
     fn capture_screen(&mut self, rect: MonitorRect) -> Result<Vec<u8>, String>;
     fn cursor_position(&mut self) -> Option<(i32, i32)> {
         None
+    }
+    fn cursor_snapshot(&mut self) -> Option<CapturedCursor> {
+        self.cursor_position()
+            .map(|(x, y)| CapturedCursor { x, y, shape: None })
+    }
+    fn set_include_cursor_in_frame(&mut self, _include: bool) -> bool {
+        false
     }
 }
 
@@ -2406,6 +2436,55 @@ impl X11ShmSegment {
     }
 }
 
+pub fn xfixes_argb_to_rgba_cursor(
+    width: u16,
+    height: u16,
+    xhot: u16,
+    yhot: u16,
+    pixels: &[u32],
+) -> Option<crate::cursor::RgbaCursor> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let orig_w = width as usize;
+    let orig_h = height as usize;
+    if pixels.len() < orig_w.checked_mul(orig_h)? {
+        return None;
+    }
+    let w = orig_w.min(256);
+    let h = orig_h.min(256);
+    let hot_x = xhot.min((w - 1) as u16);
+    let hot_y = yhot.min((h - 1) as u16);
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        let row = y * orig_w;
+        for x in 0..w {
+            let px = pixels[row + x];
+            let a = ((px >> 24) & 0xff) as u8;
+            let pr = ((px >> 16) & 0xff) as u8;
+            let pg = ((px >> 8) & 0xff) as u8;
+            let pb = (px & 0xff) as u8;
+            if a == 0 {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            } else if a == 255 {
+                rgba.extend_from_slice(&[pr, pg, pb, 255]);
+            } else {
+                let unpre = |c: u8| -> u8 {
+                    (((c as u32) * 255 + (a as u32) / 2) / (a as u32)).min(255) as u8
+                };
+                rgba.extend_from_slice(&[unpre(pr), unpre(pg), unpre(pb), a]);
+            }
+        }
+    }
+    Some(crate::cursor::RgbaCursor {
+        width: w as u32,
+        height: h as u32,
+        hot_x,
+        hot_y,
+        rgba,
+    })
+}
+
 #[cfg(not(target_os = "windows"))]
 pub struct X11Capturer {
     conn: RustConnection,
@@ -2413,6 +2492,8 @@ pub struct X11Capturer {
     format: X11PixelFormat,
     pub shm_supported: bool,
     shm: Option<X11ShmSegment>,
+    xfixes_supported: bool,
+    cached_cursor: Option<(u32, i32, crate::cursor::RgbaCursor)>,
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2461,12 +2542,22 @@ impl X11Capturer {
                 let _ = cookie.reply();
             }
         }
+        let xfixes_supported = conn
+            .extension_information(xfixes::X11_EXTENSION_NAME)
+            .map_err(|e| e.to_string())?
+            .is_some()
+            && xfixes::query_version(&conn, 4, 0)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|v| v.major_version >= 2);
         let mut capture = Self {
             conn,
             root,
             format,
             shm_supported,
             shm: None,
+            xfixes_supported,
+            cached_cursor: None,
         };
         if capture.shm_supported {
             let size = capture.format.stride(1).max(4096);
@@ -2632,6 +2723,38 @@ impl Capturer for X11Capturer {
             .reply()
             .ok()?;
         Some((reply.root_x as i32, reply.root_y as i32))
+    }
+
+    fn cursor_snapshot(&mut self) -> Option<CapturedCursor> {
+        if self.xfixes_supported {
+            if let Some(reply) = xfixes::get_cursor_image(&self.conn)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            {
+                let x = reply.x as i32;
+                let y = reply.y as i32;
+                let shape = self
+                    .cached_cursor
+                    .as_ref()
+                    .filter(|(serial, _, _)| *serial == reply.cursor_serial)
+                    .map(|(_, hash, cur)| (*hash, cur.clone()))
+                    .or_else(|| {
+                        let cur = xfixes_argb_to_rgba_cursor(
+                            reply.width,
+                            reply.height,
+                            reply.xhot,
+                            reply.yhot,
+                            &reply.cursor_image,
+                        )?;
+                        let hash = crate::cursor::compute_cursor_hash(&cur);
+                        self.cached_cursor = Some((reply.cursor_serial, hash, cur.clone()));
+                        Some((hash, cur))
+                    });
+                return Some(CapturedCursor { x, y, shape });
+            }
+        }
+        self.cursor_position()
+            .map(|(x, y)| CapturedCursor { x, y, shape: None })
     }
 }
 
@@ -2917,42 +3040,9 @@ pub fn parse_ppm_to_rgb555_top_down(ppm: &[u8]) -> Result<(u32, u32, Vec<u8>), S
     Ok((width, height, out))
 }
 
-pub fn parse_hyprland_cursorpos(raw: &str) -> Option<(i32, i32)> {
-    let (x_str, y_str) = raw.trim().split_once(',')?;
-    let x = x_str.trim().parse::<i32>().ok()?;
-    let y = y_str.trim().parse::<i32>().ok()?;
-    Some((x, y))
-}
-
-fn hyprland_cursor_position() -> Option<(i32, i32)> {
-    #[cfg(unix)]
-    {
-        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?;
-        let signature =
-            std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").filter(|v| !v.is_empty())?;
-        let sock_path = std::path::PathBuf::from(runtime_dir)
-            .join("hypr")
-            .join(signature)
-            .join(".socket.sock");
-        let mut stream = std::os::unix::net::UnixStream::connect(sock_path).ok()?;
-        let timeout = Some(Duration::from_millis(15));
-        stream.set_read_timeout(timeout).ok()?;
-        stream.set_write_timeout(timeout).ok()?;
-        stream.write_all(b"cursorpos").ok()?;
-        let mut buf = [0u8; 128];
-        let n = stream.read(&mut buf).ok()?;
-        std::str::from_utf8(&buf[..n])
-            .ok()
-            .and_then(parse_hyprland_cursorpos)
-    }
-    #[cfg(not(unix))]
-    {
-        None
-    }
-}
-
 pub struct WaylandGrimCapturer {
     shared_size: Arc<Mutex<(u32, u32)>>,
+    include_cursor_in_frame: bool,
 }
 
 impl WaylandGrimCapturer {
@@ -2969,7 +3059,10 @@ impl WaylandGrimCapturer {
         }
         let (w, h, _) = parse_ppm_to_rgb555_top_down(&out.stdout)?;
         *shared_size.lock().unwrap() = (w, h);
-        Ok(Self { shared_size })
+        Ok(Self {
+            shared_size,
+            include_cursor_in_frame: true,
+        })
     }
 }
 
@@ -3067,8 +3160,13 @@ impl Capturer for WaylandGrimCapturer {
     }
 
     fn capture_screen(&mut self, rect: MonitorRect) -> Result<Vec<u8>, String> {
+        let args: &[&str] = if self.include_cursor_in_frame {
+            &["-c", "-t", "ppm", "-s", "1", "-"]
+        } else {
+            &["-t", "ppm", "-s", "1", "-"]
+        };
         let out = Command::new("grim")
-            .args(["-t", "ppm", "-s", "1", "-"])
+            .args(args)
             .output()
             .map_err(|e| format!("grim capture failed: {e}"))?;
         if !out.status.success() {
@@ -3079,8 +3177,12 @@ impl Capturer for WaylandGrimCapturer {
         Ok(crop_or_resize_rgb555(&pixels, w as usize, h as usize, rect))
     }
 
-    fn cursor_position(&mut self) -> Option<(i32, i32)> {
-        hyprland_cursor_position()
+    fn set_include_cursor_in_frame(&mut self, include: bool) -> bool {
+        if self.include_cursor_in_frame == include {
+            return false;
+        }
+        self.include_cursor_in_frame = include;
+        true
     }
 }
 
@@ -4398,6 +4500,10 @@ struct HostSessionInner {
     force_keyframe: bool,
     last_frame: Vec<u8>,
     last_cursor_pos: Option<(i16, i16)>,
+    last_cursor_hash: Option<i32>,
+    sent_cursor_hashes: std::collections::HashSet<i32>,
+    cursor_shape_cache: std::collections::HashMap<i32, Vec<u8>>,
+    cursor_shape_lru: std::collections::VecDeque<i32>,
     peer_throttles: std::collections::HashMap<String, LoginThrottle>,
 }
 
@@ -4585,6 +4691,10 @@ impl HostSession {
             force_keyframe: true,
             last_frame: Vec::new(),
             last_cursor_pos: None,
+            last_cursor_hash: None,
+            sent_cursor_hashes: std::collections::HashSet::new(),
+            cursor_shape_cache: std::collections::HashMap::new(),
+            cursor_shape_lru: std::collections::VecDeque::new(),
             peer_throttles: std::collections::HashMap::new(),
         };
         Self::refresh_display_layout(&mut inner);
@@ -4655,11 +4765,34 @@ impl HostSession {
         if matches!(s.core.phase, HostPhase::Starting | HostPhase::Streaming) {
             s.force_keyframe = true;
             s.last_cursor_pos = None;
+            s.last_cursor_hash = None;
+            s.sent_cursor_hashes.clear();
             let actions = s.core.update_layout(new_layout);
             Self::record_actions(s, &actions);
         } else {
             s.core.layout = new_layout;
         }
+    }
+
+    fn cache_cursor_shape(
+        s: &mut HostSessionInner,
+        hash: i32,
+        cursor: &crate::cursor::RgbaCursor,
+    ) -> Option<Vec<u8>> {
+        if let Some(cached) = s.cursor_shape_cache.get(&hash).cloned() {
+            s.cursor_shape_lru.retain(|&h| h != hash);
+            s.cursor_shape_lru.push_back(hash);
+            return Some(cached);
+        }
+        let cur_bytes = crate::cursor::encode_cur_from_rgba(cursor).ok()?;
+        while s.cursor_shape_lru.len() >= 32 {
+            if let Some(oldest) = s.cursor_shape_lru.pop_front() {
+                s.cursor_shape_cache.remove(&oldest);
+            }
+        }
+        s.cursor_shape_cache.insert(hash, cur_bytes.clone());
+        s.cursor_shape_lru.push_back(hash);
+        Some(cur_bytes)
     }
 
     fn record_actions(s: &mut HostSessionInner, actions: &[HostAction]) {
@@ -4673,9 +4806,14 @@ impl HostSession {
                 HostAction::SessionStarted(_) => {
                     s.force_keyframe = true;
                     s.last_cursor_pos = None;
+                    s.last_cursor_hash = None;
+                    s.sent_cursor_hashes.clear();
                 }
                 HostAction::SessionEnded(_) => {
                     s.last_cursor_pos = None;
+                    s.last_cursor_hash = None;
+                    s.sent_cursor_hashes.clear();
+                    let _ = s.backend.capturer.set_include_cursor_in_frame(true);
                 }
                 HostAction::InjectInput(pkt) => {
                     let translated = offset_host_input_packet(pkt, ox, oy);
@@ -4690,6 +4828,22 @@ impl HostSession {
                 HostAction::ClipboardReceived(text) => {
                     let _ = crate::clipboard::set_linux_system_clipboard(text);
                     s.pending_clipboard = Some(text.clone());
+                }
+                HostAction::CursorShapeRequested(hash) => {
+                    if let Some(cur_bytes) = s.cursor_shape_cache.get(hash).cloned() {
+                        s.cursor_shape_lru.retain(|h| h != hash);
+                        s.cursor_shape_lru.push_back(*hash);
+                        if let Ok(pkt) = crate::cursor::encode_cursor_shape(*hash, &cur_bytes) {
+                            let sealed = s.core.seal_peer_packet(&pkt);
+                            s.outbound_peer_packets.push(sealed);
+                            s.sent_cursor_hashes.insert(*hash);
+                        }
+                    }
+                }
+                HostAction::SetRemoteCursorVisible(visible)
+                    if s.backend.capturer.set_include_cursor_in_frame(*visible) =>
+                {
+                    s.force_keyframe = true;
                 }
                 _ => {}
             }
@@ -4825,6 +4979,9 @@ impl HostSession {
             s.outbound_peer_packets.clear();
             s.last_frame.clear();
             s.last_cursor_pos = None;
+            s.last_cursor_hash = None;
+            s.sent_cursor_hashes.clear();
+            let _ = s.backend.capturer.set_include_cursor_in_frame(true);
             Self::refresh_display_layout(&mut s);
             (s.generation, listener)
         };
@@ -5758,11 +5915,32 @@ impl HostSession {
             }
         };
 
-        if let Some((cx, cy)) = s.backend.capturer.cursor_position() {
-            let rx = cx
+        if let Some(snap) = s.backend.capturer.cursor_snapshot() {
+            if let Some((hash, cursor)) = snap.shape {
+                if force_kf || s.last_cursor_hash != Some(hash) {
+                    if let Some(cur_bytes) = Self::cache_cursor_shape(&mut s, hash, &cursor) {
+                        if !s.sent_cursor_hashes.contains(&hash) {
+                            if let Ok(shape_pkt) =
+                                crate::cursor::encode_cursor_shape(hash, &cur_bytes)
+                            {
+                                let sealed_shape = s.core.seal_peer_packet(&shape_pkt);
+                                actions.push(HostAction::SendPeer(sealed_shape));
+                                s.sent_cursor_hashes.insert(hash);
+                            }
+                        }
+                        let sel_pkt = crate::cursor::encode_cursor_selection(hash);
+                        let sealed_sel = s.core.seal_peer_packet(&sel_pkt);
+                        actions.push(HostAction::SendPeer(sealed_sel));
+                        s.last_cursor_hash = Some(hash);
+                    }
+                }
+            }
+            let rx = snap
+                .x
                 .saturating_sub(s.core.layout.virtual_left)
                 .clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            let ry = cy
+            let ry = snap
+                .y
                 .saturating_sub(s.core.layout.virtual_top)
                 .clamp(i16::MIN as i32, i16::MAX as i32) as i16;
             if force_kf || s.last_cursor_pos != Some((rx, ry)) {
@@ -8029,17 +8207,6 @@ mod tests {
         assert!(!core.h264_mode_active);
     }
 
-    #[test]
-    fn test_parse_hyprland_cursorpos() {
-        assert_eq!(parse_hyprland_cursorpos("1234, 567\n"), Some((1234, 567)));
-        assert_eq!(parse_hyprland_cursorpos("  -320 , -45 "), Some((-320, -45)));
-        assert_eq!(parse_hyprland_cursorpos("0,0"), Some((0, 0)));
-        assert_eq!(parse_hyprland_cursorpos(""), None);
-        assert_eq!(parse_hyprland_cursorpos("1234"), None);
-        assert_eq!(parse_hyprland_cursorpos("abc, 567"), None);
-        assert_eq!(parse_hyprland_cursorpos("10, 20, 30"), None);
-    }
-
     struct CursorMockCapturer {
         frame: Vec<u8>,
         bounds: MonitorRect,
@@ -8139,6 +8306,317 @@ mod tests {
         assert_eq!(
             crate::cursor::decode_cursor_parts(&reconnect_fields).unwrap(),
             crate::cursor::CursorCommand::Position { x: 400, y: 300 }
+        );
+    }
+
+    struct CursorSnapshotMockCapturer {
+        frame: Vec<u8>,
+        bounds: MonitorRect,
+        snap: Arc<Mutex<Option<CapturedCursor>>>,
+        include_cursor: Arc<Mutex<bool>>,
+    }
+
+    impl Capturer for CursorSnapshotMockCapturer {
+        fn enumerate_displays(&mut self) -> Result<Vec<MonitorRect>, String> {
+            Ok(vec![self.bounds])
+        }
+
+        fn capture_screen(&mut self, _rect: MonitorRect) -> Result<Vec<u8>, String> {
+            Ok(self.frame.clone())
+        }
+
+        fn cursor_snapshot(&mut self) -> Option<CapturedCursor> {
+            self.snap.lock().unwrap().clone()
+        }
+
+        fn set_include_cursor_in_frame(&mut self, include: bool) -> bool {
+            let mut guard = self.include_cursor.lock().unwrap();
+            if *guard == include {
+                return false;
+            }
+            *guard = include;
+            true
+        }
+    }
+
+    #[test]
+    fn test_step_capture_cursor_shape_selection_dedup_request_and_reconnect() {
+        let bounds = MonitorRect {
+            left: 100,
+            top: 50,
+            right: 420,
+            bottom: 290,
+        };
+        let layout = DisplayLayout {
+            width: 320,
+            height: 240,
+            virtual_left: 100,
+            virtual_top: 50,
+            monitors: vec![bounds],
+        };
+        let shape_a = crate::cursor::RgbaCursor {
+            width: 2,
+            height: 2,
+            hot_x: 0,
+            hot_y: 0,
+            rgba: vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 255, 255],
+        };
+        let hash_a = crate::cursor::compute_cursor_hash(&shape_a);
+        let shape_b = crate::cursor::RgbaCursor {
+            width: 2,
+            height: 2,
+            hot_x: 1,
+            hot_y: 1,
+            rgba: vec![
+                255, 255, 255, 255, 255, 255, 255, 128, 0, 0, 0, 0, 0, 0, 0, 255,
+            ],
+        };
+        let hash_b = crate::cursor::compute_cursor_hash(&shape_b);
+
+        let snap = Arc::new(Mutex::new(Some(CapturedCursor {
+            x: 250,
+            y: 150,
+            shape: Some((hash_a, shape_a.clone())),
+        })));
+        let include_cursor = Arc::new(Mutex::new(true));
+        let mut backend = DesktopBackend::headless(320, 240);
+        backend.capturer = Box::new(CursorSnapshotMockCapturer {
+            frame: vec![0u8; 320 * 240 * 2],
+            bounds,
+            snap: snap.clone(),
+            include_cursor: include_cursor.clone(),
+        });
+        let session = HostSession::new("temp_pass", None, layout, backend);
+        session.set_auto_approve(true);
+        session
+            .handle_peer_payload(&sample_login_payload("temp_pass", "2", 1))
+            .unwrap();
+        session.handle_peer_payload(b"17").unwrap();
+
+        let decode_cmd = |action: &HostAction| match action {
+            HostAction::SendPeer(bytes) => {
+                let fields = decode_byte_array_fields_checked(bytes, None).unwrap();
+                crate::cursor::decode_cursor_parts(&fields).unwrap()
+            }
+            _ => panic!("expected HostAction::SendPeer"),
+        };
+
+        let kf_actions = session.step_capture().unwrap();
+        assert_eq!(kf_actions.len(), 4);
+        assert_eq!(
+            decode_cmd(&kf_actions[1]),
+            crate::cursor::CursorCommand::Shape {
+                hash: hash_a,
+                cursor: shape_a.clone(),
+            }
+        );
+        assert_eq!(
+            decode_cmd(&kf_actions[2]),
+            crate::cursor::CursorCommand::Selection(hash_a)
+        );
+        assert_eq!(
+            decode_cmd(&kf_actions[3]),
+            crate::cursor::CursorCommand::Position { x: 150, y: 100 }
+        );
+
+        session.handle_peer_payload(b"18").unwrap();
+        assert!(session.step_capture().unwrap().is_empty());
+
+        *snap.lock().unwrap() = Some(CapturedCursor {
+            x: 250,
+            y: 150,
+            shape: Some((hash_b, shape_b.clone())),
+        });
+        let switch_b = session.step_capture().unwrap();
+        assert_eq!(switch_b.len(), 2);
+        assert_eq!(
+            decode_cmd(&switch_b[0]),
+            crate::cursor::CursorCommand::Shape {
+                hash: hash_b,
+                cursor: shape_b.clone(),
+            }
+        );
+        assert_eq!(
+            decode_cmd(&switch_b[1]),
+            crate::cursor::CursorCommand::Selection(hash_b)
+        );
+
+        *snap.lock().unwrap() = Some(CapturedCursor {
+            x: 250,
+            y: 150,
+            shape: Some((hash_a, shape_a.clone())),
+        });
+        let switch_back_a = session.step_capture().unwrap();
+        assert_eq!(switch_back_a.len(), 1);
+        assert_eq!(
+            decode_cmd(&switch_back_a[0]),
+            crate::cursor::CursorCommand::Selection(hash_a)
+        );
+
+        {
+            let mut inner = session.inner.lock().unwrap();
+            inner.outbound_peer_packets.clear();
+        }
+        let req_actions = session
+            .handle_peer_payload(&crate::cursor::shape_request(hash_b))
+            .unwrap();
+        assert_eq!(req_actions, vec![HostAction::CursorShapeRequested(hash_b)]);
+        {
+            let inner = session.inner.lock().unwrap();
+            assert_eq!(inner.outbound_peer_packets.len(), 1);
+            let fields =
+                decode_byte_array_fields_checked(&inner.outbound_peer_packets[0], None).unwrap();
+            assert_eq!(
+                crate::cursor::decode_cursor_parts(&fields).unwrap(),
+                crate::cursor::CursorCommand::Shape {
+                    hash: hash_b,
+                    cursor: shape_b.clone(),
+                }
+            );
+        }
+
+        session.handle_peer_payload(b"19").unwrap();
+        session
+            .handle_peer_payload(&sample_login_payload_with_nonce(
+                "temp_pass",
+                "2",
+                1,
+                "87654321",
+            ))
+            .unwrap();
+        session.handle_peer_payload(b"17").unwrap();
+        let reconnect_actions = session.step_capture().unwrap();
+        assert_eq!(reconnect_actions.len(), 4);
+        assert_eq!(
+            decode_cmd(&reconnect_actions[1]),
+            crate::cursor::CursorCommand::Shape {
+                hash: hash_a,
+                cursor: shape_a,
+            }
+        );
+        assert_eq!(
+            decode_cmd(&reconnect_actions[2]),
+            crate::cursor::CursorCommand::Selection(hash_a)
+        );
+        assert_eq!(
+            decode_cmd(&reconnect_actions[3]),
+            crate::cursor::CursorCommand::Position { x: 150, y: 100 }
+        );
+
+        let nonce = "99887766";
+        let proof = md5_hex_lower(format!("{nonce}temp_pass").as_bytes());
+        let (offer_wire, viewer_offer_state) =
+            crate::e2e::create_viewer_offer_for_password(nonce, "temp_pass", "");
+        let e2e_login = format!(
+            "login:{nonce}:{proof}:320:240:7:15:15:30:16:111222333:Windows Viewer:1:{}:x:conn:2:45:0:0:{offer_wire}:6.6.133:0",
+            "0".repeat(32)
+        );
+        session.handle_peer_payload(b"19").unwrap();
+        let e2e_init_acts = session.handle_peer_payload(e2e_login.as_bytes()).unwrap();
+        let e2e_init_bytes = match &e2e_init_acts[0] {
+            HostAction::SendPeer(p) => p,
+            _ => panic!("expected init SendPeer"),
+        };
+        let e2e_init_fields = decode_byte_array_fields_checked(e2e_init_bytes, None).unwrap();
+        let mut viewer_e2e =
+            crate::e2e::finalize_viewer_handshake(&viewer_offer_state, &e2e_init_fields[3])
+                .unwrap();
+        let s17 = viewer_e2e.cipher_mut().unwrap().seal(b"17", false);
+        session.handle_peer_payload(&s17).unwrap();
+        assert!(*include_cursor.lock().unwrap());
+        let s_vis_false = viewer_e2e
+            .cipher_mut()
+            .unwrap()
+            .seal(&crate::cursor::encode_cursor_visibility(false), false);
+        let vis_acts = session.handle_peer_payload(&s_vis_false).unwrap();
+        assert_eq!(vis_acts, vec![HostAction::SetRemoteCursorVisible(false)]);
+        assert!(!*include_cursor.lock().unwrap());
+        assert!(session.inner.lock().unwrap().force_keyframe);
+        let s19 = viewer_e2e.cipher_mut().unwrap().seal(b"19", false);
+        session.handle_peer_payload(&s19).unwrap();
+        assert!(*include_cursor.lock().unwrap());
+    }
+
+    #[test]
+    fn test_xfixes_argb_to_rgba_cursor_unpremultiply_and_clamp() {
+        let pixels = vec![0x80_40_20_10, 0x00_FF_FF_FF, 0xFF_0A_14_1E, 0x40_40_00_00];
+        let cur = xfixes_argb_to_rgba_cursor(2, 2, 5, 9, &pixels).unwrap();
+        assert_eq!(cur.width, 2);
+        assert_eq!(cur.height, 2);
+        assert_eq!(cur.hot_x, 1);
+        assert_eq!(cur.hot_y, 1);
+        assert_eq!(
+            cur.rgba,
+            vec![128, 64, 32, 128, 0, 0, 0, 0, 10, 20, 30, 255, 255, 0, 0, 64,]
+        );
+        assert!(xfixes_argb_to_rgba_cursor(0, 2, 0, 0, &pixels).is_none());
+        assert!(xfixes_argb_to_rgba_cursor(3, 2, 0, 0, &pixels).is_none());
+    }
+
+    #[test]
+    fn test_host_core_cursor_visibility_and_shape_request_packets() {
+        let layout = DisplayLayout {
+            width: 320,
+            height: 240,
+            virtual_left: 0,
+            virtual_top: 0,
+            monitors: vec![MonitorRect {
+                left: 0,
+                top: 0,
+                right: 320,
+                bottom: 240,
+            }],
+        };
+        let mut plain_core = HostCore::new("temp_pass", None, layout.clone());
+        plain_core.auto_approve = true;
+        let now = Instant::now();
+        plain_core.handle_packet(&sample_login_payload("temp_pass", "2", 1), now);
+        plain_core.handle_packet(b"17", now);
+        let vis_pkt = crate::cursor::encode_cursor_visibility(false);
+        assert!(plain_core.handle_packet(&vis_pkt, now).is_empty());
+        assert_eq!(
+            plain_core.handle_packet(b"4|||-42\0", now),
+            vec![HostAction::CursorShapeRequested(-42)]
+        );
+
+        let nonce = "99887766";
+        let proof = md5_hex_lower(format!("{nonce}temp_pass").as_bytes());
+        let (offer_wire, viewer_offer_state) =
+            crate::e2e::create_viewer_offer_for_password(nonce, "temp_pass", "");
+        let login = format!(
+            "login:{nonce}:{proof}:1920:1080:7:15:15:30:16:111222333:Windows Viewer:1:{}:x:conn:2:45:0:0:{offer_wire}:6.6.133:0",
+            "0".repeat(32)
+        );
+        let mut e2e_core = HostCore::new("temp_pass", None, layout);
+        e2e_core.auto_approve = true;
+        let init_acts = e2e_core.handle_packet(login.as_bytes(), now);
+        let init_bytes = match &init_acts[0] {
+            HostAction::SendPeer(p) => p,
+            _ => panic!("expected init SendPeer"),
+        };
+        let init_fields = decode_byte_array_fields_checked(init_bytes, None).unwrap();
+        let mut viewer_e2e =
+            crate::e2e::finalize_viewer_handshake(&viewer_offer_state, &init_fields[3]).unwrap();
+        let sealed_17 = viewer_e2e.cipher_mut().unwrap().seal(b"17", false);
+        e2e_core.handle_packet(&sealed_17, now);
+
+        let sealed_vis_false = viewer_e2e.cipher_mut().unwrap().seal(&vis_pkt, false);
+        assert_eq!(
+            e2e_core.handle_packet(&sealed_vis_false, now),
+            vec![HostAction::SetRemoteCursorVisible(false)]
+        );
+        let sealed_vis_true = viewer_e2e
+            .cipher_mut()
+            .unwrap()
+            .seal(&crate::cursor::encode_cursor_visibility(true), false);
+        assert_eq!(
+            e2e_core.handle_packet(&sealed_vis_true, now),
+            vec![HostAction::SetRemoteCursorVisible(true)]
+        );
+        let sealed_req = viewer_e2e.cipher_mut().unwrap().seal(b"4|||98765", false);
+        assert_eq!(
+            e2e_core.handle_packet(&sealed_req, now),
+            vec![HostAction::CursorShapeRequested(98765)]
         );
     }
 }
