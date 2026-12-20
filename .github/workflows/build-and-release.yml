@@ -649,7 +649,7 @@ jobs:
         run: cp packaging/pubkey.gpg repo/pubkey.gpg
 
       - name: Generate index pages
-        uses: gacts/directory-listing@dbce3ff489d0e8689b0c45c6a63fe28b2a23ca66
+        uses: gacts/directory-listing@aa61588599077453e214abaefde62cae5a0c61df
         with:
           target: repo
 
